@@ -110,18 +110,18 @@ async def transcribe_and_normalize(
                         latency = max(1, int((time.perf_counter() - start) * 1000))
                         provider = "deepgram_nova2"
             elif settings.SARVAM_API_KEY:
-                async with httpx.AsyncClient(timeout=6.0) as client:
+                async with httpx.AsyncClient(timeout=12.0) as client:
                     resp = await client.post(
                         "https://api.sarvam.ai/speech-to-text",
                         headers={"api-subscription-key": settings.SARVAM_API_KEY},
                         files={"file": ("speech.webm", audio_bytes, "audio/webm")},
-                        data={"model": "saarika:v2", "language_code": "hi-IN"},
+                        data={"model": "saaras:v3", "language_code": "hi-IN"},
                     )
                     if resp.status_code == 200:
                         raw = resp.json().get("transcript") or raw
                         conf = 0.92
                         latency = max(1, int((time.perf_counter() - start) * 1000))
-                        provider = "sarvam_saarika"
+                        provider = "sarvam_saaras_v3"
         except Exception:
             pass
 
