@@ -78,11 +78,20 @@ def normalize_hinglish_transcript(text: str) -> tuple[str, str]:
     return normalized, lang_mix
 
 
+def sarvam_language_code(language_code: str | None) -> str:
+    """Map the UI language selection onto Sarvam's supported language codes."""
+    code = (language_code or "").strip().lower()
+    if code.startswith("en"):
+        return "en-IN"
+    return "hi-IN"
+
+
 async def transcribe_and_normalize(
     audio_base64: str | None,
     fallback_transcript: str,
     fallback_confidence: float = 0.95,
     fallback_latency_ms: int = 72,
+    language_code: str | None = None,
 ) -> SttResult:
     raw = fallback_transcript.strip()
     conf = fallback_confidence
@@ -115,13 +124,17 @@ async def transcribe_and_normalize(
                         "https://api.sarvam.ai/speech-to-text",
                         headers={"api-subscription-key": settings.SARVAM_API_KEY},
                         files={"file": ("speech.webm", audio_bytes, "audio/webm")},
-                        data={"model": "saaras:v3", "language_code": "hi-IN"},
+                        data={"model": "saaras:v3", "language_code": sarvam_language_code(language_code)},
                     )
                     if resp.status_code == 200:
                         raw = resp.json().get("transcript") or raw
                         conf = 0.92
                         latency = max(1, int((time.perf_counter() - start) * 1000))
                         provider = "sarvam_saaras_v3"
+                    else:
+                        # e.g. 402 insufficient_quota / 429 rate limit: report it instead of
+                        # pretending the (empty) browser transcript is a real result.
+                        provider = f"sarvam_unavailable_{resp.status_code}"
         except Exception:
             pass
 

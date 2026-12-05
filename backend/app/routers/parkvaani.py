@@ -404,6 +404,7 @@ async def speech_to_text(
     res = await layer2_stt.transcribe_and_normalize(
         audio_base64=audio_b64,
         fallback_transcript="",
+        language_code=language_code,
     )
     return {
         "transcript": res.raw_transcript,

@@ -204,6 +204,41 @@ class TestParkVaaniJudgeSuite(unittest.TestCase):
         self.assertEqual(eval_res["total"], 10)
         self.assertEqual(eval_res["passed"], 10, eval_res["results"])
 
+    def test_09_conversational_smalltalk_still_grounds_parking_kb(self) -> None:
+        hello = self._turn("Hello")
+        self.assertEqual(hello["turn"]["metrics"]["intent"], "small_talk")
+        self.assertIn("ParkVaani", hello["turn"]["assistant_reply"])
+
+        hinglish = self._turn("Namaste, kya haal hai?")
+        self.assertEqual(hinglish["turn"]["metrics"]["intent"], "small_talk")
+        self.assertIn(
+            hinglish["turn"]["metrics"]["language_mode"], ("hinglish", "hindi_roman")
+        )
+        self.assertIn("parking", hinglish["turn"]["assistant_reply"])
+
+        hindi = self._turn("नमस्ते")
+        self.assertEqual(hindi["turn"]["metrics"]["intent"], "small_talk")
+        self.assertIn("पार्कवाणी", hindi["turn"]["assistant_reply"])
+
+        intro = self._turn("Who are you and what can you do?")
+        self.assertEqual(intro["turn"]["metrics"]["intent"], "small_talk")
+
+        thanks = self._turn("Thank you")
+        self.assertEqual(thanks["turn"]["metrics"]["intent"], "small_talk")
+
+        # Parking-specific questions must still be answered from the grounded KB.
+        kb = self._turn("What are the EV charging tariffs?")
+        self.assertEqual(kb["turn"]["metrics"]["intent"], "kb_answer")
+
+        # Unrecognised non-parking chatter is redirected, not refused outright.
+        vague = self._turn("Can you help me with something?")
+        self.assertEqual(vague["turn"]["metrics"]["intent"], "clarify")
+
+        # Genuine out-of-KB factual questions are still refused honestly.
+        out_kb = self._turn("Who won yesterday's cricket match?")
+        self.assertEqual(out_kb["turn"]["metrics"]["intent"], "out_of_knowledge_base")
+        self.assertIn("not in our society/office parking knowledge base", out_kb["turn"]["assistant_reply"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

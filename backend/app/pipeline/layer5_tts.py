@@ -25,6 +25,22 @@ class TtsResult:
     cost_usd: float
 
 
+# Short, repeated phrases (greetings, clarifications, slot summaries) are synthesized once
+# and replayed from memory. Keeps identical turns at 0 ms instead of a fresh provider call.
+_TTS_CACHE: dict[tuple[str, str], tuple[str, str]] = {}
+_TTS_CACHE_MAX = 64
+
+
+def _cache_get(text: str, lang: str) -> tuple[str, str] | None:
+    return _TTS_CACHE.get((text, lang))
+
+
+def _cache_put(text: str, lang: str, audio_b64: str, mime: str) -> None:
+    if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
+        _TTS_CACHE.pop(next(iter(_TTS_CACHE)))
+    _TTS_CACHE[(text, lang)] = (audio_b64, mime)
+
+
 async def synthesize_speech(session_id: str, text: str) -> TtsResult:
     tts_chars = len(text)
     stream_state = transport_registry.start_tts(session_id)
@@ -40,12 +56,25 @@ async def synthesize_speech(session_id: str, text: str) -> TtsResult:
             cost_usd=0.0,
         )
 
+    has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in text)
+    target_lang = "hi-IN" if has_devanagari else "en-IN"
+
+    cached = _cache_get(text, target_lang)
+    if cached:
+        transport_registry.finish_tts(session_id)
+        return TtsResult(
+            audio_base64=cached[0],
+            mime_type=cached[1],
+            tts_ms=0,
+            provider="tts_cache_hit",
+            tts_chars=tts_chars,
+            cost_usd=0.0,
+        )
+
     if settings.SARVAM_API_KEY:
         start = time.perf_counter()
-        has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in text)
-        target_lang = "hi-IN" if has_devanagari else "en-IN"
         try:
-            async with httpx.AsyncClient(timeout=12.0) as client:
+            async with httpx.AsyncClient(timeout=6.0) as client:
                 resp = await client.post(
                     "https://api.sarvam.ai/text-to-speech",
                     headers={
@@ -65,6 +94,7 @@ async def synthesize_speech(session_id: str, text: str) -> TtsResult:
                     audios = payload.get("audios") or []
                     if audios and isinstance(audios[0], str):
                         elapsed = int((time.perf_counter() - start) * 1000)
+                        _cache_put(text, target_lang, audios[0], "audio/wav")
                         transport_registry.finish_tts(session_id)
                         return TtsResult(
                             audio_base64=audios[0],

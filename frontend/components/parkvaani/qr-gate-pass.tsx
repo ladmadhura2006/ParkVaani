@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { Check, Send } from "lucide-react";
 import type { GatePass } from "@/types/parkvaani";
 
 interface QrGatePassProps {
@@ -67,89 +68,92 @@ export function QrGatePass({ pass, onShareWhatsApp }: QrGatePassProps) {
   };
 
   return (
-    <div className="rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] p-5">
-      <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
+    <section className="overflow-hidden rounded-2xl border border-[#E4EAF2] bg-white shadow-[0_1px_2px_rgba(11,21,38,0.03),0_20px_44px_-34px_rgba(11,21,38,0.5)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EEF2F7] bg-gradient-to-r from-emerald-50/70 to-white px-4 py-3.5 sm:px-5">
         <div>
-          <h3 className="text-sm font-semibold text-[#0F172A]">
-            Digital QR Gate Pass
-          </h3>
-          <p className="font-mono text-[11px] text-[#475569]">
-            {pass.appointment_id} &middot; {pass.zone}
+          <div className="flex items-center gap-2">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-600 text-white">
+              <Check className="h-3.5 w-3.5" />
+            </span>
+            <h2 className="text-[13px] font-semibold tracking-tight">
+              Digital QR gate pass
+            </h2>
+          </div>
+          <p className="mt-1 font-mono text-[10.5px] text-[#5B6B82]">
+            {pass.appointment_id} · {pass.zone}
           </p>
         </div>
-        <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-800">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
           Confirmed
         </span>
       </div>
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex-1 min-w-[180px] space-y-2 text-xs">
-          <div className="flex justify-between">
-            <span className="text-[#475569]">Bay Number</span>
-            <span className="font-semibold text-[#0F172A]">
-              Bay {pass.slot_id}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-[#475569]">Vehicle Plate</span>
-            <span className="font-mono font-semibold text-[#0F172A]">
-              {pass.vehicle_plate}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-[#475569]">Time Window</span>
-            <span className="text-[#0F172A]">
-              {pass.booking_date} &middot; {pass.time_window}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-[#475569]">Host ID</span>
-            <span className="font-medium text-[#0F172A]">{pass.account_id}</span>
-          </div>
+      <div className="flex flex-wrap items-start justify-between gap-4 px-4 py-4 sm:px-5">
+        <div className="min-w-[180px] flex-1 space-y-2 text-[11.5px]">
+          {[
+            ["Bay", pass.slot_id, "mono"],
+            ["Vehicle", pass.vehicle_plate, "mono"],
+            ["Window", `${pass.booking_date} · ${pass.time_window}`, "plain"],
+            ["Host", pass.account_id, "plain"],
+          ].map(([label, value, kind]) => (
+            <div
+              key={label}
+              className="flex items-center justify-between gap-3 border-b border-dashed border-[#EEF2F7] pb-2 last:border-0 last:pb-0"
+            >
+              <span className="text-[10.5px] uppercase tracking-wide text-[#8294AC]">
+                {label}
+              </span>
+              <span
+                className={`text-right font-semibold text-[#0B1526] ${
+                  kind === "mono" ? "font-mono" : ""
+                }`}
+              >
+                {value}
+              </span>
+            </div>
+          ))}
         </div>
 
-        <div className="flex flex-col items-center rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
+        <div className="flex flex-col items-center rounded-xl border border-[#E4EAF2] bg-[#F8FAFC] p-2.5">
           <svg
-            width="84"
-            height="84"
+            width="92"
+            height="92"
             viewBox="0 0 11 11"
             shapeRendering="crispEdges"
+            role="img"
             aria-label={`QR code ${pass.qr_pass_token}`}
           >
             <rect width="11" height="11" fill="#FFFFFF" />
             {matrix.map((row, r) =>
               row.map((filled, c) =>
                 filled ? (
-                  <rect
-                    key={`${r}-${c}`}
-                    x={c}
-                    y={r}
-                    width="1"
-                    height="1"
-                    fill="#0F172A"
-                  />
+                  <rect key={`${r}-${c}`} x={c} y={r} width="1" height="1" fill="#0B1526" />
                 ) : null
               )
             )}
           </svg>
-          <span className="mt-1.5 font-mono text-[10px] font-medium text-[#0F172A]">
+          <span className="mt-2 rounded-md bg-[#0B1526] px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-white">
             {pass.qr_pass_token}
           </span>
         </div>
       </div>
 
-      <button
-        type="button"
-        disabled={sharing}
-        onClick={() => void handleShare()}
-        className="mt-4 w-full rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-2 text-xs font-medium text-[#0F172A] hover:bg-slate-100 disabled:opacity-50"
-      >
-        {isShared
-          ? "Pass Dispatched via WhatsApp (Logged to MCP)"
-          : sharing
-          ? "Sending..."
-          : "Share Pass via WhatsApp"}
-      </button>
-    </div>
+      <div className="px-4 pb-4 sm:px-5">
+        <button
+          type="button"
+          disabled={sharing}
+          onClick={() => void handleShare()}
+          className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#E4EAF2] bg-[#F8FAFC] px-4 py-2.5 text-[11.5px] font-semibold text-[#0B1526] transition-all duration-200 hover:border-[#CBD5E1] hover:bg-[#F1F5FA] active:scale-[0.99] disabled:opacity-50"
+        >
+          <Send className="h-3.5 w-3.5 text-[#5B6B82]" />
+          {isShared
+            ? "Pass dispatched via WhatsApp (logged to MCP)"
+            : sharing
+            ? "Sending…"
+            : "Share pass via WhatsApp"}
+        </button>
+      </div>
+    </section>
   );
 }

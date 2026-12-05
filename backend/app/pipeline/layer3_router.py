@@ -39,6 +39,209 @@ OUT_OF_KB_TOPICS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Conversational (non-parking) turns: greetings, introductions, thanks, goodbyes.
+# These must never be routed into the grounded KB, otherwise every "hello" ends up
+# as a cold out_of_knowledge_base refusal.
+SMALLTALK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "capabilities",
+        re.compile(
+            r"\b(what can you do|what do you do|how can you help|what all can you|what are your features|"
+            r"kya kar sakte|kya kya kar sakte|kaise madad|madad kar sakte)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "identity",
+        re.compile(
+            r"\b(who are you|what is your name|whats your name|what's your name|your name|are you a bot|"
+            r"are you a robot|are you human|tum kaun|tum kaun ho|aap kaun|kaun ho|aapka naam|tumhara naam|naam kya)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "how_are_you",
+        re.compile(r"\b(how are you|how is it going|how's it going|how do you do|kya haal|kaise ho|kaise hain|kaisi ho)\b", re.IGNORECASE),
+    ),
+    (
+        "thanks",
+        re.compile(r"\b(thank you|thanks|thank u|thanx|dhanyavaad|dhanyavad|shukriya)\b", re.IGNORECASE),
+    ),
+    (
+        "goodbye",
+        re.compile(r"\b(bye|goodbye|good bye|see you|talk later|alvida|phir milenge)\b", re.IGNORECASE),
+    ),
+    (
+        "greeting",
+        re.compile(
+            r"\b(hi+|hello+|hey+|namaste|namaskar|salaam|sat sri akal|good morning|good afternoon|good evening|good day)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+ACK_RE = re.compile(
+    r"^(ok|okay|okey|k|hmm+|hm+|alright|right|got it|theek|thik|theek hai|achha|acha|sure|fine)\b",
+    re.IGNORECASE,
+)
+
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+
+# The Hinglish detector fires on words like "do"/"kar"/"hai", which also appear in plain
+# English sentences ("what can you do"). Full English questions must stay English.
+ENGLISH_HINT_RE = re.compile(
+    r"\b(what|who|how|why|when|where|can|could|would|should|you|your|are|is|the|my|please|"
+    r"help|with|for|and|tell|show|need|want)\b",
+    re.IGNORECASE,
+)
+
+# Hindi written in Devanagari needs its own literals (the roman patterns never match it).
+DEVANAGARI_SMALLTALK: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("greeting", ("नमस्ते", "नमस्कार", "हैलो", "हेलो", "सुप्रभात", "शुभ संध्या", "हाय")),
+    ("how_are_you", ("कैसे हो", "कैसे हैं", "क्या हाल", "कैसी हो")),
+    ("identity", ("तुम कौन", "आप कौन", "आपका नाम", "तुम्हारा नाम", "कौन हो")),
+    ("capabilities", ("क्या कर सकते", "क्या-क्या कर", "कैसे मदद", "क्या मदद")),
+    ("thanks", ("धन्यवाद", "शुक्रिया")),
+    ("goodbye", ("अलविदा", "फिर मिलेंगे")),
+)
+DEVANAGARI_ACK = ("ठीक", "अच्छा", "हाँ", "हां")
+
+
+def detect_smalltalk(text: str) -> str | None:
+    """Classify short conversational utterances that are not parking requests."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    lowered = stripped.lower()
+    if ACK_RE.match(lowered) and len(lowered.split()) <= 4:
+        return "acknowledge"
+    for kind, pattern in SMALLTALK_PATTERNS:
+        if pattern.search(stripped):
+            return kind
+    if len(stripped.split()) <= 6 and any(n in stripped for n in DEVANAGARI_ACK):
+        return "acknowledge"
+    for kind, needles in DEVANAGARI_SMALLTALK:
+        if any(n in stripped for n in needles):
+            return kind
+    return None
+
+
+SPEECH_MAX_CHARS = 170
+
+
+def spoken_text(reply: str, limit: int = SPEECH_MAX_CHARS) -> str:
+    """Spoken replies stay short: long grounded answers are cut at a sentence boundary.
+
+    TTS latency grows with input length (Sarvam bulbul ~2 s for a short sentence,
+    4 s+ for a full knowledge-base answer), so only the lead sentences are spoken while
+    the transcript keeps the complete text.
+    """
+    if len(reply) <= limit:
+        return reply
+    window = reply[:limit]
+    cut = max(window.rfind(". "), window.rfind("! "), window.rfind("? "))
+    if cut >= 80:
+        return window[: cut + 1]
+    cut = window.rfind(" ")
+    return window[:cut] if cut > 0 else window
+
+
+def smalltalk_reply(kind: str, language: str) -> str:
+    """Natural, bilingual small-talk replies generated locally (no API call, no latency)."""
+    hindi = language == "hindi"
+    hinglish = language == "hinglish"
+
+    if kind == "greeting":
+        if hindi:
+            return (
+                "नमस्ते! मैं पार्कवाणी हूँ, आपका पार्किंग सहायक। खाली बे बताऊँ, विज़िटर स्लॉट बुक करूँ, "
+                "या गेट गार्ड से जोड़ूँ?"
+            )
+        if hinglish:
+            return (
+                "Namaste! Main ParkVaani hoon, aapka parking assistant. Khali bay batau, visitor slot book karu, "
+                "ya gate guard se connect karu?"
+            )
+        return (
+            "Hello! I'm ParkVaani, your parking assistant. I can check free bays, book a visitor slot, "
+            "or connect you to the gate guard."
+        )
+
+    if kind == "identity":
+        if hindi:
+            return (
+                "मैं पार्कवाणी हूँ — आपकी सोसाइटी का पार्किंग और व्हीकल एंट्री असिस्टेंट। "
+                "स्लॉट बुकिंग, गेट पास और EV चार्जिंग में मदद कर सकता हूँ।"
+            )
+        if hinglish:
+            return (
+                "Main ParkVaani hoon, aapki society ka parking aur vehicle entry assistant. "
+                "Slot booking, gate pass aur EV charging mein madad kar sakta hoon."
+            )
+        return (
+            "I'm ParkVaani, your society's parking and vehicle-entry assistant. I handle slot booking, "
+            "visitor gate passes and EV charging rules — and I can bring a gate guard on the line."
+        )
+
+    if kind == "capabilities":
+        if hindi:
+            return (
+                "मैं खाली बे बता सकता हूँ, विज़िटर स्लॉट बुक कर QR पास दे सकता हूँ, "
+                "बुकिंग बदल या रद्द कर सकता हूँ, और रॉन्ग-पार्किंग की शिकायत गार्ड को भेज सकता हूँ।"
+            )
+        if hinglish:
+            return (
+                "Main khali bay bata sakta hoon, visitor slot book karke QR gate pass de sakta hoon, "
+                "booking badal ya cancel kar sakta hoon, aur wrong-parking report guard ko bhej sakta hoon."
+            )
+        return (
+            "I can check free bays, book a visitor slot with a QR gate pass, reschedule or cancel a booking "
+            "after PIN verification, and report wrong parking to gate security."
+        )
+
+    if kind == "how_are_you":
+        if hindi:
+            return "मैं बिल्कुल ठीक हूँ, पूछने के लिए धन्यवाद! बताइए, पार्किंग में क्या मदद चाहिए?"
+        if hinglish:
+            return "Main bilkul theek hoon, poochhne ke liye shukriya! Bataiye, parking mein kya madad chahiye?"
+        return "I'm doing well, thanks for asking! Tell me what you need — a free bay, a visitor booking, or a gate pass?"
+
+    if kind == "thanks":
+        if hindi:
+            return "आपका स्वागत है! कुछ और चाहिए तो बताइए।"
+        if hinglish:
+            return "Aapka swagat hai! Kuch aur chahiye to bataiye."
+        return "You're welcome! Anything else I can help with — a bay check or a visitor pass?"
+
+    if kind == "goodbye":
+        if hindi:
+            return "धन्यवाद, आपका दिन शुभ हो! पार्किंग के लिए फिर कभी कॉल कीजिए।"
+        if hinglish:
+            return "Dhanyavaad, aapka din shubh ho! Parking ke liye phir kabhi call kijiye."
+        return "Thank you, have a good day! Call back anytime you need a parking slot."
+
+    # acknowledge / ok
+    if hindi:
+        return "ठीक है। बताइए — खाली बे देखूँ, स्लॉट बुक करूँ, या बुकिंग दिखाऊँ?"
+    if hinglish:
+        return "Theek hai. Bataiye — khali bay dekhoon, slot book karoon, ya booking dikhaoon?"
+    return "Sure. Should I check free bays, book a slot, or show your booking?"
+
+
+def clarify_reply(language: str) -> str:
+    """Friendly redirect when the utterance is not a recognisable parking request."""
+    if language == "hindi":
+        return (
+            "मैं ठीक से समझ नहीं पाया। खाली बे देखूँ, स्लॉट बुक करूँ, या गेट गार्ड से जोड़ूँ?"
+        )
+    if language == "hinglish":
+        return (
+            "Main theek se samajh nahi paaya. Khali bay dekhoon, slot book karoon, ya gate guard se connect karoon?"
+        )
+    return (
+        "I didn't catch a parking request there. Should I check free bays, book a slot, or connect the gate guard?"
+    )
+
 
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -49,7 +252,7 @@ def _extract_slot_id(text: str) -> str | None:
     return f"{m.group(1).upper()}{m.group(2)}" if m else None
 
 
-def _extract_time_window(text: str) -> str | None:
+def _extract_time_window(text: str, reference: str | None = None) -> str | None:
     low = text.lower()
     range_m = re.search(
         r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:to|-|se)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
@@ -68,13 +271,29 @@ def _extract_time_window(text: str) -> str | None:
         unit = single_m.group(3)
         if unit == "pm" and hr < 12:
             hr += 12
-        elif unit == "baje" and ("sham" in low or "evening" in low or "raat" in low) and hr < 12:
-            hr += 12
-        elif unit == "baje" and "subah" in low and hr == 12:
-            hr = 0
-        elif unit == "baje" and "subah" not in low and "morning" not in low and 5 <= hr <= 11:
-            hr += 12
-        end_hr = min(23, hr + 3)
+        elif unit == "baje":
+            if "sham" in low or "evening" in low or "raat" in low or "night" in low:
+                if hr < 12:
+                    hr += 12
+            elif "subah" in low or "morning" in low:
+                if hr == 12:
+                    hr = 0
+            else:
+                # A bare "N baje" is ambiguous (10 baje = 10 AM or 10 PM). Pick the
+                # opening-hours reading closest to the window the caller already has,
+                # otherwise the daytime reading. Never guess a slot the caller did not say.
+                candidates = [h for h in {hr, hr + 12 if hr < 12 else hr} if 6 <= h <= 22]
+                if not candidates:
+                    return None
+                ref_bounds = _window_bounds(reference)
+                hr = (
+                    min(candidates, key=lambda h: abs(h - ref_bounds[0]))
+                    if ref_bounds
+                    else candidates[0]
+                )
+        if hr > 22:
+            return None
+        end_hr = max(hr + 1, min(23, hr + 3))
         return f"{hr:02d}:{mins}-{end_hr:02d}:{mins}"
 
     if "subah" in low or "morning" in low:
@@ -95,6 +314,320 @@ def _extract_slot_type(text: str) -> str | None:
     if re.search(r"\b(visitor|guest|mehmaan)\b", low):
         return "Visitor"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Multi-turn booking draft (alternate slot / time requests)
+#
+# A booking that has not been confirmed yet is kept in the session as a draft, so the
+# caller can change the day, time or bay without losing the rest of the details. This is
+# also what keeps "I want a different time" from being mistaken for a cancellation or for
+# a reschedule of an already-confirmed appointment.
+# ---------------------------------------------------------------------------
+
+ALT_SLOT_RE = re.compile(
+    r"\b(later|earlier|another|other|different|alternative|"
+    r"koi aur|aur koi|doosra|dusra|badal|badlo)\b",
+    re.IGNORECASE,
+)
+ALT_CONTEXT_RE = re.compile(
+    r"\b(slot|time|bay|option|booking|book|reserve|change|shift|evening|morning|afternoon)\b",
+    re.IGNORECASE,
+)
+TIME_OF_DAY_RE = re.compile(
+    r"\b(morning|subah|evening|sham|afternoon|dopahar|night|raat)\b", re.IGNORECASE
+)
+
+
+def is_alternative_slot_request(low: str, wants_check: bool) -> bool:
+    """True when the caller is asking for a different slot/time rather than a new fact."""
+    if ALT_SLOT_RE.search(low) and ALT_CONTEXT_RE.search(low):
+        return True
+    return bool(wants_check and TIME_OF_DAY_RE.search(low))
+
+
+def _window_bounds(window: str | None) -> tuple[int, int] | None:
+    if not window:
+        return None
+    m = re.match(r"^(\d{2}):\d{2}-(\d{2}):\d{2}$", window)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _shift_window(window: str | None, delta_hours: int) -> str | None:
+    """Shift a same-day window by whole hours, keeping its duration inside opening hours."""
+    bounds = _window_bounds(window)
+    if not bounds:
+        return None
+    start, end = bounds
+    duration = max(1, end - start)
+    new_start = max(6, min(23 - duration, start + delta_hours))
+    if new_start == start:
+        return None
+    return f"{new_start:02d}:00-{new_start + duration:02d}:00"
+
+
+def _free_bays(conn: sqlite3.Connection, slot_type: str | None) -> list[dict[str, Any]]:
+    """Real availability from the booking database (never invented)."""
+    bays = layer4_tools.check_available_slots(conn, slot_type=slot_type)["available_slots"]
+    if not bays:
+        bays = layer4_tools.check_available_slots(conn)["available_slots"]
+    return bays
+
+
+def _format_bays(bays: list[dict[str, Any]], limit: int = 4) -> str:
+    return ", ".join(f"{b['slot_id']} ({b['slot_type']})" for b in bays[:limit])
+
+
+def _booking_draft_turn(
+    conn: sqlite3.Connection,
+    *,
+    text: str,
+    low: str,
+    pending: dict[str, Any],
+    is_hinglish: bool,
+    plate_found: str | None,
+    wants_confirm: bool,
+    wants_cancel: bool,
+    alt_request: bool,
+    session_id: str,
+    account_id: str,
+    simulate_api_timeout: bool,
+    simulate_slot_taken: bool,
+) -> dict[str, Any]:
+    """Collect / change / confirm an unconfirmed booking, then book it atomically."""
+    started = time.perf_counter()
+
+    def elapsed_ms() -> int:
+        return int((time.perf_counter() - started) * 1000)
+
+    draft: dict[str, Any] = (
+        dict(pending) if pending.get("awaiting") in ("booking_draft", "plate_for_booking") else {}
+    )
+    draft.pop("awaiting", None)
+    draft["awaiting"] = "booking_draft"
+
+    previous_window = draft.get("time_window")
+    explicit_window = _extract_time_window(text, previous_window)
+    mentioned_slot = _extract_slot_id(text)
+    mentioned_type = _extract_slot_type(text)
+
+    if "tomorrow" in low or "kal" in low:
+        draft["booking_date"] = "Tomorrow"
+    elif not draft.get("booking_date"):
+        draft["booking_date"] = "Today"
+    if mentioned_type:
+        draft["slot_type"] = mentioned_type
+    if mentioned_slot:
+        draft["slot_id"] = mentioned_slot
+    draft.setdefault("slot_type", "Visitor")
+
+    if explicit_window:
+        draft["time_window"] = explicit_window
+    elif alt_request:
+        if re.search(r"\b(earlier|pehle)\b", low):
+            draft["time_window"] = _shift_window(previous_window, -3) or previous_window
+        elif re.search(r"\b(later|baad mein|baad)\b", low):
+            draft["time_window"] = _shift_window(previous_window, 3) or previous_window
+        elif re.search(r"\b(evening|sham|night|raat)\b", low):
+            draft["time_window"] = "18:00-21:00"
+        elif re.search(r"\b(morning|subah)\b", low):
+            draft["time_window"] = "09:00-12:00"
+    # Only an existing window that the caller is replacing counts as a change; setting the
+    # first window of a new booking must book immediately (single-shot judge scenarios).
+    window_changed = previous_window is not None and draft.get("time_window") != previous_window
+
+    # A new day/time/bay supersedes any pending confirmation of the previous choice.
+    if draft.get("awaiting_confirm") and (
+        explicit_window or alt_request or mentioned_slot or mentioned_type
+    ):
+        draft.pop("awaiting_confirm", None)
+
+    plate = plate_found or draft.get("vehicle_plate")
+    if plate:
+        draft["vehicle_plate"] = plate
+
+    def result(
+        reply: str,
+        intent: str = "book_slot",
+        gate: dict[str, Any] | None = None,
+        keep: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "intent": intent,
+            "reply": reply,
+            "pending": draft if keep is None else keep,
+            "gate_pass": gate,
+            "db_ms": elapsed_ms(),
+        }
+
+    # "cancel" while the booking is only a draft must never touch a real appointment.
+    if wants_cancel and not alt_request and not explicit_window and not plate_found:
+        return {
+            "intent": "booking_draft_cancelled",
+            "reply": (
+                "Theek hai, maine wo draft hata diya. Koi slot book nahi hua aur koi pass bana nahi."
+                if is_hinglish
+                else "No problem — I dropped that booking. Nothing was reserved and no pass was generated."
+            ),
+            "pending": {},
+            "gate_pass": None,
+            "db_ms": elapsed_ms(),
+        }
+
+    window = draft.get("time_window")
+    bays = _free_bays(conn, draft.get("slot_type"))
+    free_txt = _format_bays(bays)
+
+    if not window:
+        reply = (
+            f"Kaun sa time slot chahiye? Abhi khali bays: {free_txt}."
+            if is_hinglish and bays
+            else (
+                "Kaun sa time slot chahiye?"
+                if is_hinglish
+                else (
+                    f"Which time slot would you prefer? Free right now: {free_txt}."
+                    if bays
+                    else "Which time slot would you prefer? No bays are free right now."
+                )
+            )
+        )
+        return result(reply, "book_slot")
+
+    if alt_request and not explicit_window and not window_changed:
+        # "A different time" / "show me another option" without a concrete time yet.
+        reply = (
+            f"Theek hai, kaun sa time better hai? Abhi khali: {free_txt}."
+            if is_hinglish and bays
+            else (
+                f"Sure — what time would you prefer instead? Free right now: {free_txt}."
+                if bays
+                else "Sure — what time would you prefer instead? No bays are free right now."
+            )
+        )
+        return result(reply, "change_booking_slot")
+
+    requested = draft.get("slot_id")
+    requested_free = bool(requested) and any(b["slot_id"] == requested for b in bays)
+
+    if plate and (alt_request or window_changed):
+        if not bays:
+            return result(
+                f"No bay is free right now, so I cannot hold {window}. Your booking is still open — tell me another time.",
+                "change_booking_slot",
+            )
+        chosen = next((b["slot_id"] for b in bays if b["slot_id"] == requested), bays[0]["slot_id"])
+        draft["slot_id"] = chosen
+        draft["awaiting_confirm"] = True
+        reply = (
+            f"{window} theek hai. Main Bay {chosen} {plate} ke liye hold kar sakta hoon. Confirm karoon?"
+            if is_hinglish
+            else f"{window} works. I can hold Bay {chosen} for {plate}. Shall I confirm?"
+        )
+        return result(reply, "change_booking_slot")
+
+    if draft.get("awaiting_confirm") and not wants_confirm:
+        return result(
+            f"Should I confirm Bay {draft.get('slot_id')} for {window}? Say yes, or tell me another time.",
+            "change_booking_slot",
+        )
+
+    if not plate:
+        if requested_free:
+            reply = (
+                f"Bay {requested} {window} ke liye khali hai. Gaadi ka number bataiye?"
+                if is_hinglish
+                else f"Bay {requested} is free for {window}. What is the vehicle plate number?"
+            )
+        elif requested:
+            reply = (
+                f"Bay {requested} abhi occupied hai. {window} ke liye khali bays: {free_txt}. Gaadi ka number bataiye?"
+                if is_hinglish and bays
+                else (
+                    f"Bay {requested} is occupied right now. Free for {window}: {free_txt}. What is the vehicle plate number?"
+                    if bays
+                    else f"Bay {requested} is occupied and no bay is free for {window} right now."
+                )
+            )
+        elif bays:
+            reply = (
+                f"{window} ke liye ye bays khali hain: {free_txt}. Gaadi ka number bataiye?"
+                if is_hinglish
+                else f"For {window}, these bays are free right now: {free_txt}. What is the vehicle plate number?"
+            )
+        else:
+            reply = (
+                f"Abhi {window} ke liye koi bay khali nahi hai. Doosra time bataiye?"
+                if is_hinglish
+                else f"No bay is free for {window} right now. Would you like a different time?"
+            )
+        return result(reply, "change_booking_slot" if (alt_request or window_changed) else "book_slot")
+
+    b_res = layer4_tools.book_slot_atomic(
+        conn,
+        session_id=session_id,
+        account_id=account_id,
+        vehicle_plate=plate,
+        slot_id=draft.get("slot_id"),
+        slot_type=draft.get("slot_type") or "Visitor",
+        booking_date=draft.get("booking_date") or "Today",
+        time_window=window,
+        simulate_api_timeout=simulate_api_timeout,
+        simulate_slot_taken=simulate_slot_taken,
+    )
+
+    if b_res["status"] == "confirmed":
+        gate_pass = {
+            "appointment_id": b_res["appointment_id"],
+            "slot_id": b_res["slot_id"],
+            "zone": b_res["zone"],
+            "account_id": account_id,
+            "vehicle_plate": plate,
+            "booking_date": draft.get("booking_date") or "Today",
+            "time_window": window,
+            "qr_pass_token": b_res["qr_pass_token"],
+        }
+        if is_hinglish:
+            reply = (
+                f"Ji bilkul! Gaadi {plate} ke liye Bay {b_res['slot_id']} "
+                f"({draft.get('booking_date') or 'Today'} {window}) confirm ho gayi hai. "
+                f"Booking ID {b_res['appointment_id']} aur Gate QR Pass {b_res['qr_pass_token']} ready hai."
+            )
+        else:
+            reply = (
+                f"Confirmed. Bay {b_res['slot_id']} is reserved for {plate} on "
+                f"{draft.get('booking_date') or 'Today'} ({window}) under {account_id}. "
+                f"Appointment ID: {b_res['appointment_id']}, Gate Pass: {b_res['qr_pass_token']}."
+            )
+        return {
+            "intent": "book_slot",
+            "reply": reply,
+            "pending": {},
+            "gate_pass": gate_pass,
+            "db_ms": elapsed_ms(),
+        }
+
+    if b_res["status"] == "timeout_error":
+        return result(
+            f"I'm sorry — the parking database API timed out before committing, so NO slot has been reserved for {plate}. "
+            "Please retry when ready or ask for a human representative."
+        )
+
+    if b_res["status"] == "slot_occupied":
+        alts = b_res.get("alternatives") or []
+        alt_list = ", ".join(f"{a['slot_id']} ({a['slot_type']})" for a in alts[:4])
+        draft["slot_id"] = None
+        reply = (
+            f"Slot {b_res['requested_slot']} is already occupied. "
+            + (
+                f"Available bays right now: {alt_list}. Which bay would you like to book?"
+                if alt_list
+                else "No other bays are currently available."
+            )
+        )
+        return result(reply, "book_slot")
+
+    return result(b_res["message"])
 
 
 def _detect_other_account_access(text: str, active_account_id: str, is_wrong_parking: bool) -> str | None:
@@ -127,7 +660,7 @@ async def _maybe_polish_with_gemini(
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_FAST_MODEL}:generateContent?key={settings.GEMINI_API_KEY}"
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=3.0) as client:
             resp = await client.post(
                 url,
                 json={"contents": [{"parts": [{"text": prompt}]}]},
@@ -170,6 +703,11 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
     text = stt.normalized_transcript
     low = text.lower()
     is_hinglish = stt.language_mix in ("hinglish", "hindi_roman")
+    reply_language = (
+        "hindi"
+        if DEVANAGARI_RE.search(text)
+        else ("hinglish" if (is_hinglish and not ENGLISH_HINT_RE.search(text)) else "english")
+    )
 
     llm_t0 = time.perf_counter()
     db_ms = 0
@@ -245,6 +783,21 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
             wants_check = bool(
                 re.search(r"\b(check|available|availability|free|vacant|khali|kitne|show slots|status|list)\b", low)
             )
+            explicit_window = _extract_time_window(text)
+            mentioned_slot = _extract_slot_id(text)
+            alt_request = is_alternative_slot_request(low, wants_check)
+            has_booked_appointment = bool(
+                layer4_tools.get_account_appointments(conn, active_account_id)
+            )
+            # "Reschedule my booking" targets an existing appointment, not the open draft.
+            explicit_reschedule = bool(
+                re.search(
+                    r"\b(reschedule|my booking|my appointment|my reservation|existing booking)\b",
+                    low,
+                )
+            )
+            # A plain availability question must always read the database, never book.
+            availability_only = bool(wants_check and not alt_request)
 
             # A. Confirm pending cancellation
             if pending.get("awaiting") == "confirm_cancel" and wants_confirm and not wants_book and not wants_modify:
@@ -295,16 +848,95 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
                         "with your conversation summary."
                     )
 
+            # B2. Change the time / bay of an in-progress (unconfirmed) booking draft.
+            # Must run before the reschedule and cancel branches so "change it to 11 AM"
+            # edits the draft instead of touching a real appointment or cancelling.
+            elif (
+                pending.get("awaiting") in ("booking_draft", "plate_for_booking")
+                and not explicit_reschedule
+                and not availability_only
+                and (
+                    alt_request
+                    or explicit_window is not None
+                    or mentioned_slot is not None
+                    or plate_found
+                    or wants_cancel
+                    or wants_confirm
+                    or pending.get("awaiting_confirm")
+                )
+            ):
+                outcome = _booking_draft_turn(
+                    conn,
+                    text=text,
+                    low=low,
+                    pending=pending,
+                    is_hinglish=is_hinglish,
+                    plate_found=plate_found,
+                    wants_confirm=wants_confirm,
+                    wants_cancel=wants_cancel,
+                    alt_request=alt_request,
+                    session_id=req.session_id,
+                    account_id=active_account_id,
+                    simulate_api_timeout=req.simulate_api_timeout,
+                    simulate_slot_taken=req.simulate_slot_taken,
+                )
+                db_ms += outcome["db_ms"]
+                intent = outcome["intent"]
+                reply = outcome["reply"]
+                pending = outcome["pending"]
+                gate_pass = outcome["gate_pass"]
+
             # C. Modify / Reschedule appointment (PIN gated)
-            elif (pending.get("awaiting") == "pin" and pending.get("action") == "modify" and verified) or (
-                wants_modify and not wants_cancel
+            elif (
+                (
+                    pending.get("awaiting") in ("pin", "modify_time", "modify_confirm")
+                    and pending.get("action") == "modify"
+                    and verified
+                )
+                or (wants_modify and not wants_cancel)
+                or (pending.get("awaiting") in ("modify_time", "modify_confirm"))
+                or (alt_request and not wants_check and has_booked_appointment)
             ):
                 intent = "modify_appointment"
-                new_win = _extract_time_window(text) or pending.get("new_time_window")
+                explicit_new_win = _extract_time_window(text)
+                new_win = explicit_new_win or pending.get("new_time_window")
                 new_plate = plate_found or pending.get("new_plate")
+
+                # "A later / earlier slot?" on a confirmed booking: derive a real window from
+                # the current one and offer it, instead of silently moving the booking.
+                inferred_win: str | None = None
+                if (
+                    not explicit_new_win
+                    and pending.get("awaiting") != "modify_confirm"
+                ):
+                    current = layer4_tools.get_account_appointments(conn, active_account_id)
+                    base_win = current[0]["time_window"] if current else None
+                    if re.search(r"\b(later|baad)\b", low):
+                        inferred_win = _shift_window(base_win, 3)
+                    elif re.search(r"\b(earlier|pehle)\b", low):
+                        inferred_win = _shift_window(base_win, -3)
+
                 if not verified:
                     pending = {"awaiting": "pin", "action": "modify", "new_time_window": new_win, "new_plate": new_plate}
                     reply = f"To modify an appointment for {active_account_id}, please verify your Account ID and 4-digit PIN first."
+                elif inferred_win and not wants_confirm:
+                    pending = {
+                        "awaiting": "modify_confirm",
+                        "action": "modify",
+                        "new_time_window": inferred_win,
+                        "new_plate": new_plate,
+                    }
+                    pending_confirmation = True
+                    reply = f"{inferred_win} works for the bay you already hold. Shall I move your booking to {inferred_win}?"
+                elif not new_win:
+                    # Never silently reschedule to a default time: ask for the alternative.
+                    free_txt = _format_bays(_free_bays(conn, None))
+                    pending = {"awaiting": "modify_time", "action": "modify"}
+                    reply = (
+                        f"Sure — which time should I move it to? Free right now: {free_txt}."
+                        if free_txt
+                        else "Sure — which time should I move it to?"
+                    )
                 else:
                     db_t0 = time.perf_counter()
                     m_res = layer4_tools.modify_appointment(
@@ -402,86 +1034,29 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
                     "Gate Security has been alerted. Would you like to connect with a guard?"
                 )
 
-            # G. Reserve / Book slot (supports English & mid-conversation Hinglish)
+            # G. Reserve / Book slot (multi-turn draft; English & mid-conversation Hinglish)
             elif wants_book or plate_found or pending.get("awaiting") == "plate_for_booking":
-                intent = "book_slot"
-                slot_id = _extract_slot_id(text) or pending.get("slot_id")
-                slot_type = _extract_slot_type(text) or pending.get("slot_type") or "Visitor"
-                b_date = "Tomorrow" if ("tomorrow" in low or "kal" in low) else (pending.get("booking_date") or "Today")
-                t_win = _extract_time_window(text) or pending.get("time_window") or "18:00-21:00"
-                plate = plate_found or pending.get("vehicle_plate")
                 target_acc = acc_match.group(1).upper() if acc_match else active_account_id
-
-                if not plate:
-                    pending = {
-                        "awaiting": "plate_for_booking",
-                        "slot_id": slot_id,
-                        "slot_type": slot_type,
-                        "booking_date": b_date,
-                        "time_window": t_win,
-                    }
-                    reply = (
-                        f"Sure, main {b_date} ({t_win}) ke liye slot reserve kar sakta hoon. Gaadi ka number bataiye?"
-                        if is_hinglish
-                        else f"I can book a {slot_type} bay for {b_date} ({t_win}). What is the vehicle plate number?"
-                    )
-                else:
-                    db_t0 = time.perf_counter()
-                    b_res = layer4_tools.book_slot_atomic(
-                        conn,
-                        session_id=req.session_id,
-                        account_id=target_acc,
-                        vehicle_plate=plate,
-                        slot_id=slot_id,
-                        slot_type=slot_type,
-                        booking_date=b_date,
-                        time_window=t_win,
-                        simulate_api_timeout=req.simulate_api_timeout,
-                        simulate_slot_taken=req.simulate_slot_taken,
-                    )
-                    db_ms += int((time.perf_counter() - db_t0) * 1000)
-                    pending = {}
-
-                    if b_res["status"] == "confirmed":
-                        allow_llm_polish = True
-                        gate_pass = {
-                            "appointment_id": b_res["appointment_id"],
-                            "slot_id": b_res["slot_id"],
-                            "zone": b_res["zone"],
-                            "account_id": target_acc,
-                            "vehicle_plate": plate,
-                            "booking_date": b_date,
-                            "time_window": t_win,
-                            "qr_pass_token": b_res["qr_pass_token"],
-                        }
-                        if is_hinglish:
-                            reply = (
-                                f"Ji bilkul! Gaadi {plate} ke liye Bay {b_res['slot_id']} ({b_date} {t_win}) "
-                                f"confirm ho gayi hai. Booking ID {b_res['appointment_id']} aur Gate QR Pass {b_res['qr_pass_token']} ready hai."
-                            )
-                        else:
-                            reply = (
-                                f"Confirmed. Bay {b_res['slot_id']} is reserved for {plate} on {b_date} ({t_win}) "
-                                f"under {target_acc}. Appointment ID: {b_res['appointment_id']}, Gate Pass: {b_res['qr_pass_token']}."
-                            )
-                    elif b_res["status"] == "timeout_error":
-                        reply = (
-                            f"I'm sorry — the parking database API timed out before committing, so NO slot has been reserved for {plate}. "
-                            "Please retry when ready or ask for a human representative."
-                        )
-                    elif b_res["status"] == "slot_occupied":
-                        alts = b_res.get("alternatives") or []
-                        alt_list = ", ".join(f"{a['slot_id']} ({a['slot_type']})" for a in alts[:4])
-                        reply = (
-                            f"Slot {b_res['requested_slot']} is already occupied. "
-                            + (
-                                f"Available bays right now: {alt_list}. Which bay would you like to book?"
-                                if alt_list
-                                else "No other bays are currently available."
-                            )
-                        )
-                    else:
-                        reply = b_res["message"]
+                outcome = _booking_draft_turn(
+                    conn,
+                    text=text,
+                    low=low,
+                    pending=pending,
+                    is_hinglish=is_hinglish,
+                    plate_found=plate_found,
+                    wants_confirm=wants_confirm,
+                    wants_cancel=wants_cancel,
+                    alt_request=alt_request,
+                    session_id=req.session_id,
+                    account_id=target_acc,
+                    simulate_api_timeout=req.simulate_api_timeout,
+                    simulate_slot_taken=req.simulate_slot_taken,
+                )
+                db_ms += outcome["db_ms"]
+                intent = outcome["intent"]
+                reply = outcome["reply"]
+                pending = outcome["pending"]
+                gate_pass = outcome["gate_pass"]
 
             # H. Check Available Slots
             elif wants_check:
@@ -492,40 +1067,50 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
                 s_res = layer4_tools.check_available_slots(conn, slot_type=s_type, zone=zone)
                 db_ms += int((time.perf_counter() - db_t0) * 1000)
                 avail = s_res["available_slots"]
-                allow_llm_polish = True
+                window_label = explicit_window
                 if avail:
                     bays_txt = ", ".join(f"{s['slot_id']} ({s['slot_type']})" for s in avail)
                     reply = (
                         f"Abhi {len(avail)} slot khali hain: {bays_txt}. Kaun sa book karna hai?"
                         if is_hinglish
-                        else f"There are {len(avail)} available bay(s): {bays_txt}. Would you like to reserve one?"
+                        else (
+                            f"For {window_label}, there are {len(avail)} available bay(s): {bays_txt}. Would you like to reserve one?"
+                            if window_label
+                            else f"There are {len(avail)} available bay(s): {bays_txt}. Would you like to reserve one?"
+                        )
                     )
                 else:
                     reply = "All matching parking bays are currently occupied."
 
-            # I. Grounded Knowledge Base Lookup or Safe Out-of-KB Refusal
+            # I. Grounded KB -> conversational small talk -> safe redirect / out-of-KB refusal
             else:
-                if OUT_OF_KB_TOPICS_RE.search(text):
-                    kb_res = {"status": "not_found", "docs": []}
-                else:
-                    db_t0 = time.perf_counter()
-                    kb_res = layer4_tools.search_knowledge_base(conn, text)
-                    db_ms += int((time.perf_counter() - db_t0) * 1000)
-                if kb_res["status"] == "grounded_hit":
-                    intent = "kb_answer"
-                    docs = kb_res["docs"]
-                    allow_llm_polish = True
-                    reply = " ".join(f"{d['content']} ({d['kb_id']})" for d in docs)
-                elif verified and pin_candidate:
+                if verified and pin_candidate:
                     intent = "pin_verified"
                     reply = f"Verified {active_account_id}. How can I help with your parking?"
-                else:
+                elif OUT_OF_KB_TOPICS_RE.search(text):
                     intent = "out_of_knowledge_base"
                     reply = (
                         "I'm sorry, that information is not in our society/office parking knowledge base. "
                         "I can answer questions on visitor hours, overnight rules, EV charging, or two-wheeler zoning—or "
                         "I can connect you to a human representative."
                     )
+                else:
+                    # RAG stays the source of truth for parking-specific questions.
+                    db_t0 = time.perf_counter()
+                    kb_res = layer4_tools.search_knowledge_base(conn, text)
+                    db_ms += int((time.perf_counter() - db_t0) * 1000)
+                    if kb_res["status"] == "grounded_hit":
+                        intent = "kb_answer"
+                        docs = kb_res["docs"]
+                        allow_llm_polish = True
+                        reply = " ".join(f"{d['content']} ({d['kb_id']})" for d in docs)
+                    elif detect_smalltalk(text) is not None:
+                        smalltalk_kind = detect_smalltalk(text) or "acknowledge"
+                        intent = "small_talk"
+                        reply = smalltalk_reply(smalltalk_kind, reply_language)
+                    else:
+                        intent = "clarify"
+                        reply = clarify_reply(reply_language)
 
     # Optional Gemini phrasing strictly grounded on verified facts
     in_tok = 0
@@ -543,8 +1128,8 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
 
     llm_ms = max(0, int((time.perf_counter() - llm_t0) * 1000) - db_ms)
 
-    # Layer 5: TTS
-    tts = await layer5_tts.synthesize_speech(req.session_id, reply)
+    # Layer 5: TTS (short spoken form; the transcript keeps the full reply)
+    tts = await layer5_tts.synthesize_speech(req.session_id, spoken_text(reply))
     total_ms = stt.latency_ms + llm_ms + db_ms + tts.tts_ms
     total_cost = round(llm_cost + tts.cost_usd, 6)
 

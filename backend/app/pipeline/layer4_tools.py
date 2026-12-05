@@ -279,7 +279,9 @@ def book_slot_atomic(
         "vehicle_plate": clean_plate,
         "booking_date": booking_date,
         "time_window": time_window,
-        "qr_pass_token": mcp_res.get("qr_code_token") or qr_token,
+        # The pass the caller is told about must be the one stored on the appointment (the same
+        # token the QR gate pass renders), never a second token minted by the dispatch step.
+        "qr_pass_token": qr_token,
         "mcp_dispatch": mcp_res,
     }
 
