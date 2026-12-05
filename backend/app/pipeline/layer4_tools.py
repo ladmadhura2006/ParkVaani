@@ -37,8 +37,8 @@ def search_knowledge_base(conn: sqlite3.Connection, query: str) -> dict[str, Any
         for word in doc["title"].lower().split():
             if len(word) > 4 and word in q_lower:
                 score += 1
-        # Require strong parking-domain signal (at least 2 keyword hits or title+keyword)
-        if score >= 3:
+        # Require at least 1 exact KB keyword hit (score >= 2)
+        if score >= 2:
             scored.append((score, doc, hits))
 
     scored.sort(key=lambda item: item[0], reverse=True)

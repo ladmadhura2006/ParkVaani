@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import secrets
 import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 
 from app.core.config import settings
 from app.db.database import ensure_session, get_conn, init_db
-from app.pipeline import layer1_audio, layer3_router, layer4_tools, layer6_telemetry
+from app.pipeline import layer1_audio, layer2_stt, layer3_router, layer4_tools, layer6_telemetry
 from app.schemas.parkvaani import (
     CallStateRequest,
     InterruptRequest,
@@ -249,6 +251,167 @@ async def verify_account(req: VerifyAccountRequest) -> dict[str, Any]:
     if res["status"] != "verified":
         raise HTTPException(status_code=403, detail=res["reason"])
     return {"verified": True, "account": res, "state": _build_snapshot(req.session_id)}
+
+
+def _ensure_auth_tables(conn: Any) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            phone TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    # Idempotent non-production Judge Demo account
+    demo_exists = conn.execute(
+        "SELECT user_id FROM users WHERE email = ?", ("judge@parkvaani.demo",)
+    ).fetchone()
+    if not demo_exists:
+        conn.execute(
+            "INSERT INTO users (user_id, name, email, phone, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "USR-JUDGE",
+                "Judge Demo (Non-Production)",
+                "judge@parkvaani.demo",
+                "+91-90000-00001",
+                _hash_password("Judge@123"),
+                datetime.utcnow().isoformat(),
+            ),
+        )
+        conn.commit()
+
+
+def _hash_password(password: str, salt: str | None = None) -> str:
+    s = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), s.encode("utf-8"), 100_000)
+    return f"{s}${dk.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    if "$" not in stored:
+        return False
+    salt, _ = stored.split("$", 1)
+    return secrets.compare_digest(_hash_password(password, salt), stored)
+
+
+@router.post("/auth/register")
+def auth_register(payload: dict[str, Any]) -> dict[str, Any]:
+    name = str(payload.get("name") or "").strip()
+    email = str(payload.get("email") or "").strip().lower()
+    phone = str(payload.get("phone") or "").strip()
+    password = str(payload.get("password") or "")
+    if not name or not email or not phone or len(password) < 6:
+        raise HTTPException(status_code=400, detail="Name, email, phone, and password (min 6 chars) are required.")
+    with get_conn() as conn:
+        _ensure_auth_tables(conn)
+        existing = conn.execute("SELECT user_id FROM users WHERE email = ?", (email,)).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="An account with this email already exists.")
+        user_id = f"USR-{secrets.token_hex(3).upper()}"
+        now = datetime.utcnow().isoformat()
+        conn.execute(
+            "INSERT INTO users (user_id, name, email, phone, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, name, email, phone, _hash_password(password), now),
+        )
+        token = secrets.token_urlsafe(32)
+        conn.execute("INSERT INTO user_sessions (token, user_id, created_at) VALUES (?, ?, ?)", (token, user_id, now))
+        conn.commit()
+    return {"token": token, "user": {"user_id": user_id, "name": name, "email": email, "phone": phone}}
+
+
+@router.post("/auth/login")
+def auth_login(payload: dict[str, Any]) -> dict[str, Any]:
+    email = str(payload.get("email") or "").strip().lower()
+    password = str(payload.get("password") or "")
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="Email and password are required.")
+    with get_conn() as conn:
+        _ensure_auth_tables(conn)
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if not row or not _verify_password(password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        token = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO user_sessions (token, user_id, created_at) VALUES (?, ?, ?)",
+            (token, row["user_id"], datetime.utcnow().isoformat()),
+        )
+        conn.commit()
+    return {
+        "token": token,
+        "user": {"user_id": row["user_id"], "name": row["name"], "email": row["email"], "phone": row["phone"]},
+    }
+
+
+@router.get("/auth/me")
+def auth_me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    token = authorization.split(" ", 1)[1].strip()
+    with get_conn() as conn:
+        _ensure_auth_tables(conn)
+        row = conn.execute(
+            """
+            SELECT u.user_id, u.name, u.email, u.phone
+            FROM user_sessions s JOIN users u ON s.user_id = u.user_id
+            WHERE s.token = ?
+            """,
+            (token,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="Session expired or invalid.")
+    return {"user": dict(row)}
+
+
+@router.post("/auth/logout")
+def auth_logout(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        with get_conn() as conn:
+            _ensure_auth_tables(conn)
+            conn.execute("DELETE FROM user_sessions WHERE token = ?", (token,))
+            conn.commit()
+    return {"logged_out": True}
+
+
+@router.post("/stt")
+async def speech_to_text(
+    file: UploadFile = File(...),
+    language_code: str = Form("hi-IN"),
+) -> dict[str, Any]:
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        return {
+            "transcript": "",
+            "normalized_transcript": "",
+            "provider": "empty_audio",
+            "latency_ms": 0,
+            "language_mix": "en",
+        }
+    audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+    res = await layer2_stt.transcribe_and_normalize(
+        audio_base64=audio_b64,
+        fallback_transcript="",
+    )
+    return {
+        "transcript": res.raw_transcript,
+        "normalized_transcript": res.normalized_transcript,
+        "provider": res.provider,
+        "latency_ms": res.latency_ms,
+        "language_mix": res.language_mix,
+    }
 
 
 @router.post("/turn")

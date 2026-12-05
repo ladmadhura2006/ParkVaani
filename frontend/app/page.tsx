@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Mic, Phone, PhoneOff } from "lucide-react";
-import { JudgeDrawer } from "@/components/parkvaani/judge-drawer";
 import { LightSlideshow } from "@/components/parkvaani/light-slideshow";
 import { QrGatePass } from "@/components/parkvaani/qr-gate-pass";
 import { apiFetch } from "@/lib/api";
@@ -78,15 +77,26 @@ export default function ParkVaaniWorkspace() {
     "default" | "ev" | "wrong_parking" | "gate"
   >("default");
 
-  const [accountIdInput, setAccountIdInput] = useState("A-402");
+  const [accountIdInput, setAccountIdInput] = useState("");
   const [pinInput, setPinInput] = useState("");
   const [verifyFeedback, setVerifyFeedback] = useState<string | null>(null);
+  const [authUser, setAuthUser] = useState<{
+    user_id: string;
+    name: string;
+    email: string;
+    phone: string;
+  } | null>(null);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authName, setAuthName] = useState("");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPhone, setAuthPhone] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const [textDraft, setTextDraft] = useState("");
   const [liveInterim, setLiveInterim] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [isRunningSuite, setIsRunningSuite] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [simulateApiTimeout, setSimulateApiTimeout] = useState(false);
   const [simulateSlotTaken, setSimulateSlotTaken] = useState(false);
@@ -107,6 +117,13 @@ export default function ParkVaaniWorkspace() {
   const listenStartRef = useRef<number>(0);
   const lastSentRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAssistantTextRef = useRef<string>("");
+  const speechStartedAtRef = useRef<number>(0);
+  const [speechLang, setSpeechLang] = useState<"en-IN" | "hi-IN">("en-IN");
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const vadRafRef = useRef<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
 
   const stopSpeechOutput = useCallback(() => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
@@ -128,6 +145,8 @@ export default function ParkVaaniWorkspace() {
     ) => {
       if (typeof window === "undefined") return;
       stopSpeechOutput();
+      lastAssistantTextRef.current = text.toLowerCase();
+      speechStartedAtRef.current = performance.now();
 
       if (audioBase64 && mimeType) {
         const audio = new Audio(`data:${mimeType};base64,${audioBase64}`);
@@ -191,6 +210,18 @@ export default function ParkVaaniWorkspace() {
   useEffect(() => {
     if (typeof window !== "undefined") {
       window.speechSynthesis?.getVoices();
+      const savedToken = window.localStorage.getItem("parkvaani_token");
+      if (savedToken) {
+        void fetch("/api/auth/me", {
+          headers: { Authorization: `Bearer ${savedToken}` },
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { user?: { user_id: string; name: string; email: string; phone: string } } | null) => {
+            if (data?.user) setAuthUser(data.user);
+            else window.localStorage.removeItem("parkvaani_token");
+          })
+          .catch(() => {});
+      }
     }
     let cancelled = false;
     Promise.all([
@@ -333,6 +364,177 @@ export default function ParkVaaniWorkspace() {
     ]
   );
 
+  const stopSarvamVad = useCallback(() => {
+    if (vadRafRef.current !== null) {
+      cancelAnimationFrame(vadRafRef.current);
+      vadRafRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
+  const startSarvamVadListening = useCallback(async () => {
+    if (
+      typeof window === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      return false;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      mediaStreamRef.current = stream;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+
+      const data = new Uint8Array(analyser.fftSize);
+      let isRecording = false;
+      let silenceStart = 0;
+      let loudFrames = 0;
+      let chunks: BlobPart[] = [];
+
+      const startRecorder = () => {
+        if (isRecording || !callActiveRef.current) return;
+        chunks = [];
+        const recorder = new MediaRecorder(stream, {
+          mimeType: MediaRecorder.isTypeSupported("audio/webm")
+            ? "audio/webm"
+            : undefined,
+        });
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) chunks.push(ev.data);
+        };
+        recorder.onstop = async () => {
+          const blob = new Blob(chunks, { type: "audio/webm" });
+          chunks = [];
+          if (blob.size < 1200 || !callActiveRef.current) return;
+          setCallStatus("Processing");
+          const form = new FormData();
+          form.append("file", blob, "speech.webm");
+          form.append("language_code", speechLang);
+          try {
+            const res = await fetch("/api/stt", { method: "POST", body: form });
+            if (res.ok) {
+              const stt = (await res.json()) as {
+                transcript?: string;
+                latency_ms?: number;
+              };
+              const text = (stt.transcript || "").trim();
+              if (text) {
+                await sendUtterance(text, {
+                  measuredSttMs: stt.latency_ms ?? 0,
+                });
+                return;
+              }
+            }
+          } catch {
+            // fallback to listening
+          }
+          if (callActiveRef.current && !isSpeakingRef.current) {
+            setCallStatus("Listening");
+          }
+        };
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        isRecording = true;
+        silenceStart = 0;
+      };
+
+      const tick = () => {
+        if (!callActiveRef.current) return;
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        const now = performance.now();
+
+        if (isSpeakingRef.current) {
+          if (
+            now - speechStartedAtRef.current > 450 &&
+            rms > 0.065
+          ) {
+            loudFrames += 1;
+            if (loudFrames >= 2) {
+              loudFrames = 0;
+              stopSpeechOutput();
+              interruptedNextTurnRef.current = true;
+              setCallStatus("Interrupted");
+              setTranscript((prev) =>
+                prev.map((item, idx) =>
+                  idx === prev.length - 1 && item.role === "assistant"
+                    ? { ...item, interrupted: true }
+                    : item
+                )
+              );
+              void apiFetch("/api/interrupt", {
+                method: "POST",
+                body: JSON.stringify({ session_id: SESSION_ID }),
+              }).catch(() => {});
+              startRecorder();
+            }
+          } else {
+            loudFrames = 0;
+          }
+        } else {
+          if (rms > 0.025) {
+            silenceStart = 0;
+            if (!isRecording) startRecorder();
+          } else if (isRecording) {
+            if (silenceStart === 0) silenceStart = now;
+            if (now - silenceStart > 1600) {
+              isRecording = false;
+              try {
+                mediaRecorderRef.current?.stop();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+
+        vadRafRef.current = requestAnimationFrame(tick);
+      };
+
+      setErrorBanner(null);
+      if (!isSpeakingRef.current) setCallStatus("Listening");
+      vadRafRef.current = requestAnimationFrame(tick);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [sendUtterance, speechLang, stopSpeechOutput]);
+
   const startListening = useCallback(() => {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) return;
@@ -362,7 +564,7 @@ export default function ParkVaaniWorkspace() {
     }
 
     const recognition = new SpeechRec();
-    recognition.lang = "en-IN";
+    recognition.lang = speechLang;
     recognition.interimResults = true;
     recognition.continuous = true;
 
@@ -382,7 +584,18 @@ export default function ParkVaaniWorkspace() {
       }
 
       const spokenText = (finalSegment || interim).trim();
+      const spokenLower = spokenText.toLowerCase();
+      const isAssistantEcho =
+        spokenLower.length >= 4 &&
+        lastAssistantTextRef.current.includes(spokenLower);
+
       if (spokenText && isSpeakingRef.current) {
+        if (
+          isAssistantEcho ||
+          performance.now() - speechStartedAtRef.current < 450
+        ) {
+          return;
+        }
         stopSpeechOutput();
         interruptedNextTurnRef.current = true;
         setCallStatus("Interrupted");
@@ -489,14 +702,20 @@ export default function ParkVaaniWorkspace() {
           ]
         : prev
     );
-    if (speechSupported) {
-      startListening();
-    }
-    speakText(greeting, null, null, speechSupported ? "Listening" : "Ready");
+    setTimeout(() => {
+      if (!callActiveRef.current) return;
+      void startSarvamVadListening().then((started) => {
+        if (!started && callActiveRef.current && speechSupported && !recognitionRef.current) {
+          startListening();
+        }
+      });
+    }, 2800);
+    speakText(greeting, null, null, "Listening");
   };
 
   const handleEndCall = async () => {
     callActiveRef.current = false;
+    stopSarvamVad();
     if (restartTimerRef.current) {
       clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
@@ -655,6 +874,162 @@ export default function ParkVaaniWorkspace() {
   const wrongReports = snapshot?.wrong_parking_reports ?? [];
   const handoffTickets = snapshot?.handoff_tickets ?? [];
 
+  if (!authUser) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] p-6 text-[#0F172A]">
+        <div className="w-full max-w-md rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] p-6 shadow-xs">
+          <h1 className="text-lg font-semibold text-[#0F172A]">ParkVaani</h1>
+          <p className="mt-1 text-xs text-[#475569]">
+            Sign in or create an account to access parking bookings, voice assistant, and QR gate passes.
+          </p>
+
+          <div className="mt-4 flex gap-2 border-b border-[#E2E8F0] pb-3">
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError(null);
+                setAuthMode("login");
+              }}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium ${
+                authMode === "login"
+                  ? "bg-[#0F172A] text-white"
+                  : "border border-[#E2E8F0] bg-[#FFFFFF] text-[#475569]"
+              }`}
+            >
+              Login
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError(null);
+                setAuthMode("register");
+              }}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium ${
+                authMode === "register"
+                  ? "bg-[#0F172A] text-white"
+                  : "border border-[#E2E8F0] bg-[#FFFFFF] text-[#475569]"
+              }`}
+            >
+              Register
+            </button>
+          </div>
+
+          <form
+            className="mt-4 flex flex-col gap-3"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setAuthError(null);
+              const endpoint =
+                authMode === "login" ? "/api/auth/login" : "/api/auth/register";
+              const body =
+                authMode === "login"
+                  ? { email: authEmail, password: authPassword }
+                  : {
+                      name: authName,
+                      email: authEmail,
+                      phone: authPhone,
+                      password: authPassword,
+                    };
+              try {
+                const res = await apiFetch<{
+                  token: string;
+                  user: { user_id: string; name: string; email: string; phone: string };
+                }>(endpoint, {
+                  method: "POST",
+                  body: JSON.stringify(body),
+                });
+                window.localStorage.setItem("parkvaani_token", res.token);
+                setAuthUser(res.user);
+              } catch (err: unknown) {
+                setAuthError(
+                  err instanceof Error ? err.message : "Authentication failed"
+                );
+              }
+            }}
+          >
+            {authMode === "register" && (
+              <>
+                <input
+                  type="text"
+                  required
+                  placeholder="Full Name"
+                  value={authName}
+                  onChange={(e) => setAuthName(e.target.value)}
+                  className="rounded-md border border-[#E2E8F0] px-3 py-2 text-xs text-[#0F172A]"
+                />
+                <input
+                  type="tel"
+                  required
+                  placeholder="Phone Number"
+                  value={authPhone}
+                  onChange={(e) => setAuthPhone(e.target.value)}
+                  className="rounded-md border border-[#E2E8F0] px-3 py-2 text-xs text-[#0F172A]"
+                />
+              </>
+            )}
+            <input
+              type="email"
+              required
+              placeholder="Email"
+              value={authEmail}
+              onChange={(e) => setAuthEmail(e.target.value)}
+              className="rounded-md border border-[#E2E8F0] px-3 py-2 text-xs text-[#0F172A]"
+            />
+            <input
+              type="password"
+              required
+              minLength={6}
+              placeholder="Password (min 6 chars)"
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+              className="rounded-md border border-[#E2E8F0] px-3 py-2 text-xs text-[#0F172A]"
+            />
+            {authError && <p className="text-xs text-red-600">{authError}</p>}
+            <button
+              type="submit"
+              className="rounded-md bg-[#0F172A] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
+            >
+              {authMode === "login" ? "Login" : "Create Account"}
+            </button>
+          </form>
+
+          <div className="mt-5 border-t border-[#E2E8F0] pt-4">
+            <p className="text-[11px] font-medium text-[#475569]">
+              Non-Production Judge Demo Account
+            </p>
+            <button
+              type="button"
+              onClick={async () => {
+                setAuthError(null);
+                try {
+                  const res = await apiFetch<{
+                    token: string;
+                    user: { user_id: string; name: string; email: string; phone: string };
+                  }>("/api/auth/login", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      email: "judge@parkvaani.demo",
+                      password: "Judge@123",
+                    }),
+                  });
+                  window.localStorage.setItem("parkvaani_token", res.token);
+                  setAuthUser(res.user);
+                } catch (err: unknown) {
+                  setAuthError(
+                    err instanceof Error ? err.message : "Demo login failed"
+                  );
+                }
+              }}
+              className="mt-2 w-full rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-2 text-xs font-medium text-[#0F172A] hover:bg-slate-100"
+            >
+              Try Judge Demo (judge@parkvaani.demo)
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="relative min-h-screen text-[#0F172A]">
       {/* Light-Veil Ambient Background Slideshow */}
@@ -673,31 +1048,53 @@ export default function ParkVaaniWorkspace() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(false)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium ${
-                !drawerOpen
-                  ? "bg-[#0F172A] text-white"
-                  : "border border-[#E2E8F0] bg-[#FFFFFF] text-[#475569] hover:bg-[#F8FAFC]"
-              }`}
-            >
-              User View
-            </button>
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(true)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium ${
-                drawerOpen
-                  ? "bg-[#0F172A] text-white"
-                  : "border border-[#E2E8F0] bg-[#FFFFFF] text-[#0F172A] hover:bg-[#F8FAFC]"
-              }`}
-            >
-              Judge X-Ray &amp; Metrics
-              {evalResults
-                ? ` (${evalResults.filter((r) => r.passed).length}/10)`
-                : ""}
-            </button>
+            {authUser ? (
+              <>
+                <span className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A]">
+                  {authUser.name} ({authUser.email})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const token = window.localStorage.getItem("parkvaani_token");
+                    if (token) {
+                      void fetch("/api/auth/logout", {
+                        method: "POST",
+                        headers: { Authorization: `Bearer ${token}` },
+                      });
+                      window.localStorage.removeItem("parkvaani_token");
+                    }
+                    setAuthUser(null);
+                  }}
+                  className="rounded-md border border-[#E2E8F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#475569] hover:bg-[#F8FAFC]"
+                >
+                  Logout
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setAuthMode("login");
+                  }}
+                  className="rounded-md border border-[#E2E8F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+                >
+                  Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setAuthMode("register");
+                  }}
+                  className="rounded-md bg-[#0F172A] px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+                >
+                  Register
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => void handleResetSession()}
@@ -787,7 +1184,17 @@ export default function ParkVaaniWorkspace() {
                   English and Hinglish code-switching with instant barge-in
                 </p>
               </div>
-              <div className="flex items-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] transition-colors duration-150">
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="Speech recognition language"
+                  value={speechLang}
+                  onChange={(e) => setSpeechLang(e.target.value as "en-IN" | "hi-IN")}
+                  className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-[#0F172A] transition-colors duration-150 hover:bg-slate-100"
+                >
+                  <option value="en-IN">EN / Hinglish</option>
+                  <option value="hi-IN">Hindi (हिन्दी)</option>
+                </select>
+                <div className="flex items-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] transition-colors duration-150">
                 <span
                   className={`h-2 w-2 rounded-full ${
                     callStatus === "Listening"
@@ -803,6 +1210,7 @@ export default function ParkVaaniWorkspace() {
                 />
                 <Mic className="h-3.5 w-3.5 text-[#475569]" />
                 <span>{callStatus}</span>
+              </div>
               </div>
             </div>
 
@@ -1045,25 +1453,105 @@ export default function ParkVaaniWorkspace() {
         </section>
       </main>
 
-      {/* Judge X-Ray & Metrics Drawer */}
-      <JudgeDrawer
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-        snapshot={snapshot}
-        scenarios={scenarios}
-        evalResults={evalResults}
-        simulateApiTimeout={simulateApiTimeout}
-        simulateSlotTaken={simulateSlotTaken}
-        repOnline={repOnline}
-        isBusy={isSending}
-        isRunningSuite={isRunningSuite}
-        onToggleApiTimeout={() => setSimulateApiTimeout((p) => !p)}
-        onToggleSlotTaken={() => setSimulateSlotTaken((p) => !p)}
-        onToggleRepOnline={() => setRepOnline((p) => !p)}
-        onRunSingleScenario={(sc) => void handleRunSingleScenario(sc)}
-        onRunAllScenarios={() => void handleRunAllScenarios()}
-        onResetSession={() => void handleResetSession()}
-      />
+              {authMode && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/25 p-4">
+                  <div className="w-full max-w-sm rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] p-5 shadow-sm">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-sm font-semibold text-[#0F172A]">
+                        {authMode === "login" ? "Login to ParkVaani" : "Create Account"}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setAuthMode("login")}
+                        className="text-xs text-[#475569] hover:text-[#0F172A]"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <form
+                      className="mt-4 flex flex-col gap-3"
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        setAuthError(null);
+                        const endpoint =
+                          authMode === "login" ? "/api/auth/login" : "/api/auth/register";
+                        const body =
+                          authMode === "login"
+                            ? { email: authEmail, password: authPassword }
+                            : {
+                                name: authName,
+                                email: authEmail,
+                                phone: authPhone,
+                                password: authPassword,
+                              };
+                        try {
+                          const res = await apiFetch<{
+                            token: string;
+                            user: { user_id: string; name: string; email: string; phone: string };
+                          }>(endpoint, {
+                            method: "POST",
+                            body: JSON.stringify(body),
+                          });
+                          window.localStorage.setItem("parkvaani_token", res.token);
+                          setAuthUser(res.user);
+                          setAuthMode("login");
+                        } catch (err: unknown) {
+                          setAuthError(
+                            err instanceof Error ? err.message : "Authentication failed"
+                          );
+                        }
+                      }}
+                    >
+                      {authMode === "register" && (
+                        <>
+                          <input
+                            type="text"
+                            required
+                            placeholder="Full Name"
+                            value={authName}
+                            onChange={(e) => setAuthName(e.target.value)}
+                            className="rounded-md border border-[#E2E8F0] px-3 py-2 text-xs text-[#0F172A]"
+                          />
+                          <input
+                            type="tel"
+                            required
+                            placeholder="Phone Number"
+                            value={authPhone}
+                            onChange={(e) => setAuthPhone(e.target.value)}
+                            className="rounded-md border border-[#E2E8F0] px-3 py-2 text-xs text-[#0F172A]"
+                          />
+                        </>
+                      )}
+                      <input
+                        type="email"
+                        required
+                        placeholder="Email"
+                        value={authEmail}
+                        onChange={(e) => setAuthEmail(e.target.value)}
+                        className="rounded-md border border-[#E2E8F0] px-3 py-2 text-xs text-[#0F172A]"
+                      />
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        placeholder="Password (min 6 chars)"
+                        value={authPassword}
+                        onChange={(e) => setAuthPassword(e.target.value)}
+                        className="rounded-md border border-[#E2E8F0] px-3 py-2 text-xs text-[#0F172A]"
+                      />
+                      {authError && (
+                        <p className="text-xs text-red-600">{authError}</p>
+                      )}
+                      <button
+                        type="submit"
+                        className="rounded-md bg-[#0F172A] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
+                      >
+                        {authMode === "login" ? "Login" : "Register"}
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              )}
     </div>
   );
 }
