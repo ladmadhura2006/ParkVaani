@@ -1453,7 +1453,7 @@ export default function ParkVaaniWorkspace() {
         </section>
       </main>
 
-              {authMode && (
+              {!authUser && authMode && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/25 p-4">
                   <div className="w-full max-w-sm rounded-lg border border-[#E2E8F0] bg-[#FFFFFF] p-5 shadow-sm">
                     <div className="flex items-center justify-between">
