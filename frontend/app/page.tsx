@@ -500,21 +500,21 @@ export default function ParkVaaniWorkspace() {
       let captureStartedAt = 0;
       let noiseFloor = 0;
       let voicedFrames = 0;
-      let loudFrames = 0;
+      let preRoll = false;
       let speechFrames = 0;
       let emptySttStreak = 0;
       let chunks: BlobPart[] = [];
 
-      const startRecorder = () => {
+      const startRecorder = (preRollOnly = false) => {
         if (
           isRecording ||
           !callActiveRef.current ||
-          isSendingRef.current ||
           (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")
         ) {
           return;
         }
         chunks = [];
+        preRoll = preRollOnly;
         const recorder = new MediaRecorder(stream, {
           mimeType: MediaRecorder.isTypeSupported("audio/webm")
             ? "audio/webm"
@@ -529,10 +529,20 @@ export default function ParkVaaniWorkspace() {
         recorder.onstop = async () => {
           isRecording = false;
           speechFrames = 0;
+          const wasPreRoll = preRoll;
+          preRoll = false;
           const voiced = voicedFrames;
           voicedFrames = 0;
           const blob = new Blob(chunks, { type: "audio/webm" });
           chunks = [];
+          if (wasPreRoll) {
+            // A capture opened while the agent was busy that never became confirmed speech
+            // is our own voice or room noise: drop it rather than transcribe ourselves.
+            if (callActiveRef.current && !isSpeakingRef.current) {
+              setCallStatus("Listening");
+            }
+            return;
+          }
           // Under ~300 ms of voiced audio is a click, a door or background noise, not speech:
           // never spend an STT round trip on it and never let it end the caller's turn.
           if (blob.size < 1200 || !callActiveRef.current || voiced < 3) {
@@ -652,67 +662,71 @@ export default function ParkVaaniWorkspace() {
         }
         const speechThreshold = Math.max(0.02, Math.min(0.08, noiseFloor * 2.2));
 
-        if (isSpeakingRef.current) {
-          // Assistant is talking: only a clearly louder human voice barges in.
-          speechFrames = 0;
+        // The caller has to be heard while the agent is talking too: people answer as soon
+        // as they have understood, and a long reply used to swallow the whole sentence.
+        // Capture therefore always uses the same speech gate as normal listening; only
+        // cutting our own reply short needs a louder signal, because our own voice measures
+        // 0.012 avg / 0.033 peak here and must never interrupt us.
+        const busy = isSpeakingRef.current || isSendingRef.current;
+        const bargeGate = Math.max(0.04, speechThreshold * 1.8);
+        const gate = speechThreshold;
+
+        if (rms > gate) {
           silenceStart = 0;
-          const bargeThreshold = Math.max(0.06, noiseFloor * 6);
-          if (now - speechStartedAtRef.current > 600 && rms > bargeThreshold) {
-            loudFrames += 1;
-            if (loudFrames >= 3) {
-              loudFrames = 0;
-              stopSpeechOutput();
-              interruptedNextTurnRef.current = true;
-              setCallStatus("Interrupted");
-              setTranscript((prev) =>
-                prev.map((item, idx) =>
-                  idx === prev.length - 1 && item.role === "assistant"
-                    ? { ...item, interrupted: true }
-                    : item
-                )
-              );
-              void apiFetch("/api/interrupt", {
-                method: "POST",
-                body: JSON.stringify({ session_id: SESSION_ID }),
-              }).catch(() => {});
-              startRecorder();
-            }
-          } else {
-            loudFrames = 0;
+          speechFrames += 1;
+          if (isRecording) voicedFrames += 1;
+          // While the agent is busy, open the recorder on the first frame so the caller's
+          // opening words are kept; that pre-roll is dropped unless the speech is confirmed.
+          if (!isRecording && (busy ? speechFrames >= 1 : speechFrames >= 2)) {
+            startRecorder(busy);
           }
-        } else if (isSendingRef.current) {
-          // A turn is in flight: never open a second capture and never cut the caller off.
-          speechFrames = 0;
-          silenceStart = 0;
-          loudFrames = 0;
+          const confirmed = speechFrames >= 3;
+          if (isRecording && confirmed) {
+            // 300 ms of speech above the listening gate: a real utterance, so the blob from
+            // this capture will be sent even though it began while we were busy.
+            preRoll = false;
+          }
+          if (
+            isSpeakingRef.current &&
+            confirmed &&
+            rms > bargeGate &&
+            now - speechStartedAtRef.current > 400
+          ) {
+            // Clearly louder than our own echo on top of confirmed speech: yield the floor.
+            stopSpeechOutput();
+            interruptedNextTurnRef.current = true;
+            setCallStatus("Interrupted");
+            setTranscript((prev) =>
+              prev.map((item, idx) =>
+                idx === prev.length - 1 && item.role === "assistant"
+                  ? { ...item, interrupted: true }
+                  : item
+              )
+            );
+            void apiFetch("/api/interrupt", {
+              method: "POST",
+              body: JSON.stringify({ session_id: SESSION_ID }),
+            }).catch(() => {});
+          }
         } else {
-          if (rms > speechThreshold) {
-            silenceStart = 0;
-            speechFrames += 1;
-            if (isRecording) voicedFrames += 1;
-            // ~200 ms of sustained speech before capture starts: short enough not to clip
-            // the first word, long enough to ignore a click or a single noise spike.
-            if (!isRecording && speechFrames >= 2) startRecorder();
-          } else {
-            speechFrames = 0;
-            if (isRecording) {
-              if (silenceStart === 0) silenceStart = now;
-              // A natural pause mid-sentence is common (thinking, dictating a plate number),
-              // so short utterances get 1.2 s of silence while already-long captures are cut
-              // at 800 ms to keep the turn responsive.
-              const captureMs = now - captureStartedAt;
-              const silenceLimit = captureMs > 5000 ? 800 : 1200;
-              if (now - silenceStart > silenceLimit) {
-                isRecording = false;
-                try {
-                  mediaRecorderRef.current?.stop();
-                } catch {
-                  // ignore
-                }
+          speechFrames = 0;
+          if (isRecording) {
+            if (silenceStart === 0) silenceStart = now;
+            // A natural pause mid-sentence is common (thinking, dictating a plate number),
+            // so short utterances get 1.2 s of silence while already-long captures are cut
+            // at 800 ms to keep the turn responsive.
+            const captureMs = now - captureStartedAt;
+            const silenceLimit = captureMs > 5000 ? 800 : 1200;
+            if (now - silenceStart > silenceLimit) {
+              isRecording = false;
+              try {
+                mediaRecorderRef.current?.stop();
+              } catch {
+                // ignore
               }
-            } else {
-              silenceStart = 0;
             }
+          } else {
+            silenceStart = 0;
           }
         }
       };

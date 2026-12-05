@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ParkVaani">
+  <rect width="512" height="512" rx="112" fill="#0B1526"/>
+  <rect x="172" y="116" width="56" height="280" rx="18" fill="#10B981"/>
+  <path d="M172 116h98a98 98 0 0 1 0 196h-42v-92h42a50 50 0 0 0 0-100h-98z" fill="#10B981"/>
+  <rect x="150" y="424" width="212" height="20" rx="10" fill="#10B981"/>
+</svg>
