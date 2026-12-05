@@ -40,10 +40,47 @@ async def synthesize_speech(session_id: str, text: str) -> TtsResult:
             cost_usd=0.0,
         )
 
+    if settings.SARVAM_API_KEY:
+        start = time.perf_counter()
+        has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in text)
+        target_lang = "hi-IN" if has_devanagari else "en-IN"
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.post(
+                    "https://api.sarvam.ai/text-to-speech",
+                    headers={
+                        "api-subscription-key": settings.SARVAM_API_KEY,
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "inputs": [text[:500]],
+                        "target_language_code": target_lang,
+                        "speaker": "priya",
+                        "model": "bulbul:v3",
+                        "enable_preprocessing": True,
+                    },
+                )
+                if resp.status_code == 200 and not stream_state.cancel_event.is_set():
+                    payload = resp.json()
+                    audios = payload.get("audios") or []
+                    if audios and isinstance(audios[0], str):
+                        elapsed = int((time.perf_counter() - start) * 1000)
+                        transport_registry.finish_tts(session_id)
+                        return TtsResult(
+                            audio_base64=audios[0],
+                            mime_type="audio/wav",
+                            tts_ms=elapsed,
+                            provider="sarvam_bulbul_v3",
+                            tts_chars=tts_chars,
+                            cost_usd=round(tts_chars * 0.000012, 6),
+                        )
+        except Exception:
+            pass
+
     if settings.CARTESIA_API_KEY:
         start = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.post(
                     "https://api.cartesia.ai/tts/bytes",
                     headers={
@@ -75,7 +112,7 @@ async def synthesize_speech(session_id: str, text: str) -> TtsResult:
     if settings.ELEVENLABS_API_KEY:
         start = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.post(
                     f"https://api.elevenlabs.io/v1/text-to-speech/{settings.ELEVENLABS_VOICE_ID}",
                     headers={

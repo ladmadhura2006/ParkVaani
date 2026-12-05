@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Mic, Phone, PhoneOff } from "lucide-react";
 import { JudgeDrawer } from "@/components/parkvaani/judge-drawer";
 import { LightSlideshow } from "@/components/parkvaani/light-slideshow";
 import { QrGatePass } from "@/components/parkvaani/qr-gate-pass";
@@ -786,8 +787,22 @@ export default function ParkVaaniWorkspace() {
                   English and Hinglish code-switching with instant barge-in
                 </p>
               </div>
-              <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A]">
-                Status: {callStatus}
+              <div className="flex items-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] transition-colors duration-150">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    callStatus === "Listening"
+                      ? "bg-emerald-500"
+                      : callStatus === "Speaking"
+                      ? "bg-blue-500"
+                      : callStatus === "Processing"
+                      ? "bg-amber-500"
+                      : callStatus === "Interrupted"
+                      ? "bg-rose-500"
+                      : "bg-slate-400"
+                  }`}
+                />
+                <Mic className="h-3.5 w-3.5 text-[#475569]" />
+                <span>{callStatus}</span>
               </div>
             </div>
 
@@ -796,8 +811,9 @@ export default function ParkVaaniWorkspace() {
                 type="button"
                 onClick={handleStartCall}
                 disabled={callActive}
-                className="rounded-md bg-[#0F172A] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#0F172A] px-4 py-2 text-xs font-medium text-white shadow-xs transition-colors duration-150 hover:bg-slate-800 disabled:opacity-40"
               >
+                <Phone className="h-3.5 w-3.5" />
                 Start Call
               </button>
 
@@ -805,8 +821,9 @@ export default function ParkVaaniWorkspace() {
                 type="button"
                 onClick={() => void handleEndCall()}
                 disabled={!callActive && callStatus === "Ready"}
-                className="rounded-md border border-[#E2E8F0] bg-[#FFFFFF] px-4 py-2 text-xs font-medium text-[#475569] hover:bg-[#F8FAFC] disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#E2E8F0] bg-[#FFFFFF] px-4 py-2 text-xs font-medium text-[#475569] shadow-xs transition-colors duration-150 hover:bg-[#F8FAFC] hover:text-[#0F172A] disabled:opacity-40"
               >
+                <PhoneOff className="h-3.5 w-3.5" />
                 End Call
               </button>
             </div>
