@@ -1,0 +1,109 @@
+"""
+Layer 5: Text-to-Speech (TTS) with Real Wall-Clock Timing.
+Uses Cartesia / ElevenLabs when configured, or zero-overhead browser speechSynthesis.
+"""
+
+from __future__ import annotations
+
+import base64
+import time
+from dataclasses import dataclass
+
+import httpx
+
+from app.core.config import settings
+from app.pipeline.layer1_audio import transport_registry
+
+
+@dataclass
+class TtsResult:
+    audio_base64: str | None
+    mime_type: str | None
+    tts_ms: int
+    provider: str
+    tts_chars: int
+    cost_usd: float
+
+
+async def synthesize_speech(session_id: str, text: str) -> TtsResult:
+    tts_chars = len(text)
+    stream_state = transport_registry.start_tts(session_id)
+
+    if stream_state.cancel_event.is_set():
+        transport_registry.finish_tts(session_id)
+        return TtsResult(
+            audio_base64=None,
+            mime_type=None,
+            tts_ms=0,
+            provider="cancelled_barge_in",
+            tts_chars=0,
+            cost_usd=0.0,
+        )
+
+    if settings.CARTESIA_API_KEY:
+        start = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(
+                    "https://api.cartesia.ai/tts/bytes",
+                    headers={
+                        "X-API-Key": settings.CARTESIA_API_KEY,
+                        "Cartesia-Version": "2024-06-10",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model_id": "sonic-multilingual",
+                        "transcript": text,
+                        "voice": {"mode": "id", "id": settings.CARTESIA_VOICE_ID},
+                        "output_format": {"container": "mp3", "bit_rate": 64000, "sample_rate": 24000},
+                    },
+                )
+                if resp.status_code == 200 and not stream_state.cancel_event.is_set():
+                    elapsed = int((time.perf_counter() - start) * 1000)
+                    transport_registry.finish_tts(session_id)
+                    return TtsResult(
+                        audio_base64=base64.b64encode(resp.content).decode("ascii"),
+                        mime_type="audio/mpeg",
+                        tts_ms=elapsed,
+                        provider="cartesia_sonic",
+                        tts_chars=tts_chars,
+                        cost_usd=round(tts_chars * 0.000015, 6),
+                    )
+        except Exception:
+            pass
+
+    if settings.ELEVENLABS_API_KEY:
+        start = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(
+                    f"https://api.elevenlabs.io/v1/text-to-speech/{settings.ELEVENLABS_VOICE_ID}",
+                    headers={
+                        "xi-api-key": settings.ELEVENLABS_API_KEY,
+                        "Content-Type": "application/json",
+                    },
+                    json={"text": text, "model_id": "eleven_multilingual_v2"},
+                )
+                if resp.status_code == 200 and not stream_state.cancel_event.is_set():
+                    elapsed = int((time.perf_counter() - start) * 1000)
+                    transport_registry.finish_tts(session_id)
+                    return TtsResult(
+                        audio_base64=base64.b64encode(resp.content).decode("ascii"),
+                        mime_type="audio/mpeg",
+                        tts_ms=elapsed,
+                        provider="elevenlabs_multilingual",
+                        tts_chars=tts_chars,
+                        cost_usd=round(tts_chars * 0.00003, 6),
+                    )
+        except Exception:
+            pass
+
+    transport_registry.finish_tts(session_id)
+    return TtsResult(
+        audio_base64=None,
+        mime_type=None,
+        tts_ms=0,
+        provider="browser_speechSynthesis",
+        tts_chars=tts_chars,
+        cost_usd=0.0,
+    )
