@@ -297,7 +297,7 @@ def _extract_slot_id(text: str) -> str | None:
 
 
 def _extract_time_window(text: str, reference: str | None = None) -> str | None:
-    low = text.lower()
+    low = re.sub(r"\b([ap])\.m\.?", r"\1m", text.lower())
     range_m = re.search(
         r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:to|-|se)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
         low,
