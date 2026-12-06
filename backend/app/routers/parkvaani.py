@@ -457,8 +457,35 @@ async def update_call_state(req: CallStateRequest) -> dict[str, Any]:
     return {"ok": True, "state": _build_snapshot(req.session_id)}
 
 
+def _strong_reset_token_configured() -> bool:
+    from app.core.config import settings
+
+    return bool(settings.RESET_TOKEN) and len(settings.RESET_TOKEN) >= 32
+
+
+def _require_demo_token(x_reset_token: str | None) -> None:
+    """Enforce an optional demo/admin token when one is configured."""
+    from app.core.config import settings
+
+    if settings.RESET_TOKEN:
+        if not x_reset_token or not secrets.compare_digest(x_reset_token, settings.RESET_TOKEN):
+            raise HTTPException(status_code=403, detail="Invalid or missing demo token.")
+
+
 @router.post("/reset")
-async def reset_database(session_id: str = "demo-session") -> dict[str, Any]:
+async def reset_database(session_id: str = "demo-session", x_reset_token: str | None = Header(default=None)) -> dict[str, Any]:
+    from app.core.config import settings
+
+    if not settings.ALLOW_DB_RESET:
+        raise HTTPException(status_code=403, detail="Database reset is disabled.")
+    # A reset can never be enabled without a strong token, even locally.
+    if not _strong_reset_token_configured():
+        raise HTTPException(
+            status_code=403,
+            detail="Database reset requires a strong RESET_TOKEN (>= 32 chars) when ALLOW_DB_RESET=true.",
+        )
+    if not x_reset_token or not secrets.compare_digest(x_reset_token, settings.RESET_TOKEN):
+        raise HTTPException(status_code=403, detail="Invalid reset token.")
     init_db(reset=True)
     return {"ok": True, "state": _build_snapshot(session_id)}
 
@@ -533,7 +560,9 @@ def _evaluate_scenario(sc_id: str, res: Any) -> tuple[bool, str]:
 
 
 @router.post("/scenarios/run")
-async def run_scenarios(req: ScenarioRunRequest) -> dict[str, Any]:
+async def run_scenarios(req: ScenarioRunRequest, x_reset_token: str | None = Header(default=None)) -> dict[str, Any]:
+    # Scenario run resets the database; enforce the same demo-token gate as /api/reset.
+    _require_demo_token(x_reset_token)
     init_db(reset=True)
     eval_session = req.session_id or "eval-suite"
     targets = (
@@ -580,7 +609,8 @@ async def run_scenarios(req: ScenarioRunRequest) -> dict[str, Any]:
 
 
 @router.post("/mcp")
-async def mcp_json_rpc(req: McpJsonRpcRequest) -> dict[str, Any]:
+async def mcp_json_rpc(req: McpJsonRpcRequest, x_reset_token: str | None = Header(default=None)) -> dict[str, Any]:
+    _require_demo_token(x_reset_token)
     with get_conn() as conn:
         return handle_mcp_rpc(
             conn,

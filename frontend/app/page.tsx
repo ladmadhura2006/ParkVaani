@@ -182,6 +182,13 @@ export default function ParkVaaniWorkspace() {
   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSendingRef = useRef(false);
+  // Holds a caller utterance captured while the agent was speaking (pre-roll) so it
+  // can be sent as the next turn once the reply finishes, instead of racing into a
+  // second /api/turn while one is in flight (Risk 1).
+  const queuedPreRollRef = useRef<string | null>(null);
+  // Serializes captures so two of them can never race into two overlapping
+  // /api/turn calls (the "pre-roll fires a second turn while one is in flight" risk).
+  const turnLockRef = useRef(false);
   const startBrowserSttRef = useRef<(() => void) | null>(null);
   const lastAssistantTextRef = useRef<string>("");
   const speechStartedAtRef = useRef<number>(0);
@@ -226,14 +233,20 @@ export default function ParkVaaniWorkspace() {
         audio.onended = () => {
           isSpeakingRef.current = false;
           setCallStatus(nextStatus);
+          const q = queuedPreRollRef.current;
+          if (q) { queuedPreRollRef.current = null; void sendUtterance(q, { measuredSttMs: 0 }); }
         };
         audio.onerror = () => {
           isSpeakingRef.current = false;
           setCallStatus(nextStatus);
+          const q = queuedPreRollRef.current;
+          if (q) { queuedPreRollRef.current = null; void sendUtterance(q, { measuredSttMs: 0 }); }
         };
         void audio.play().catch(() => {
           isSpeakingRef.current = false;
           setCallStatus(nextStatus);
+          const q = queuedPreRollRef.current;
+          if (q) { queuedPreRollRef.current = null; void sendUtterance(q, { measuredSttMs: 0 }); }
         });
         return;
       }
@@ -254,10 +267,14 @@ export default function ParkVaaniWorkspace() {
         utterance.onend = () => {
           isSpeakingRef.current = false;
           setCallStatus(nextStatus);
+          const q = queuedPreRollRef.current;
+          if (q) { queuedPreRollRef.current = null; void sendUtterance(q, { measuredSttMs: 0 }); }
         };
         utterance.onerror = () => {
           isSpeakingRef.current = false;
           setCallStatus(nextStatus);
+          const q = queuedPreRollRef.current;
+          if (q) { queuedPreRollRef.current = null; void sendUtterance(q, { measuredSttMs: 0 }); }
         };
         window.speechSynthesis.speak(utterance);
         return;
@@ -339,7 +356,7 @@ export default function ParkVaaniWorkspace() {
       const now = Date.now();
       if (
         lastSentRef.current.text.toLowerCase() === clean.toLowerCase() &&
-        now - lastSentRef.current.at < 1500
+        now - lastSentRef.current.at < 30000
       ) {
         return;
       }
@@ -356,6 +373,7 @@ export default function ParkVaaniWorkspace() {
 
       setIsSending(true);
       isSendingRef.current = true;
+      queuedPreRollRef.current = null;
       setCallStatus("Processing");
       setCallActive(true);
       callActiveRef.current = true;
@@ -474,6 +492,17 @@ export default function ParkVaaniWorkspace() {
     ) {
       return false;
     }
+    // Re-entrancy guard: a second start while one VAD is alive leaves an orphaned
+    // recorder whose silence timer never runs (its tick closure is dropped when
+    // vadRafRef is overwritten), which is what produced the runaway 16 s captures.
+    // Reuse a live VAD instead of starting another one.
+    if (vadRafRef.current !== null || mediaStreamRef.current) {
+      const tracks = mediaStreamRef.current?.getTracks() ?? [];
+      const alive =
+        tracks.length > 0 && tracks.some((t) => t.readyState === "live");
+      if (alive && vadRafRef.current !== null) return true;
+      stopSarvamVad();
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -501,6 +530,7 @@ export default function ParkVaaniWorkspace() {
       let noiseFloor = 0;
       let voicedFrames = 0;
       let preRoll = false;
+      let startedWhileBusy = false;
       let speechFrames = 0;
       let emptySttStreak = 0;
       let chunks: BlobPart[] = [];
@@ -515,6 +545,7 @@ export default function ParkVaaniWorkspace() {
         }
         chunks = [];
         preRoll = preRollOnly;
+        startedWhileBusy = preRollOnly;
         const recorder = new MediaRecorder(stream, {
           mimeType: MediaRecorder.isTypeSupported("audio/webm")
             ? "audio/webm"
@@ -528,9 +559,13 @@ export default function ParkVaaniWorkspace() {
         };
         recorder.onstop = async () => {
           isRecording = false;
+          // Drop the stale ref so a later capture isn't blocked by this recorder.
+          if (mediaRecorderRef.current === recorder) mediaRecorderRef.current = null;
           speechFrames = 0;
           const wasPreRoll = preRoll;
           preRoll = false;
+          const wasStartedWhileBusy = startedWhileBusy;
+          startedWhileBusy = false;
           const voiced = voicedFrames;
           voicedFrames = 0;
           const blob = new Blob(chunks, { type: "audio/webm" });
@@ -571,9 +606,32 @@ export default function ParkVaaniWorkspace() {
               if (heard) {
                 emptySttStreak = 0;
                 cloudSttDownRef.current = false;
-                await sendUtterance(heard, {
-                  measuredSttMs: stt.latency_ms ?? 0,
-                });
+                // A capture that opened while the agent was speaking (pre-roll) is queued
+                // instead of sent immediately, so it becomes the next turn only after the
+                // current reply finishes — no racing second /api/turn (Risk 1).
+                if (wasStartedWhileBusy && isSpeakingRef.current) {
+                  queuedPreRollRef.current = heard;
+                  return;
+                }
+                // Serialize with any in-flight turn; drop rather than race.
+                if (turnLockRef.current) {
+                  if (!isSpeakingRef.current) setCallStatus("Listening");
+                  return;
+                }
+                turnLockRef.current = true;
+                try {
+                  let waited = 0;
+                  while (isSendingRef.current && waited < 8000) {
+                    await new Promise((r) => setTimeout(r, 100));
+                    waited += 100;
+                  }
+                  if (isSendingRef.current || !callActiveRef.current) return;
+                  await sendUtterance(heard, {
+                    measuredSttMs: stt.latency_ms ?? 0,
+                  });
+                } finally {
+                  turnLockRef.current = false;
+                }
                 return;
               }
             } else {
@@ -667,7 +725,15 @@ export default function ParkVaaniWorkspace() {
         // Capture therefore always uses the same speech gate as normal listening; only
         // cutting our own reply short needs a louder signal, because our own voice measures
         // 0.012 avg / 0.033 peak here and must never interrupt us.
-        const busy = isSpeakingRef.current || isSendingRef.current;
+        // While a turn is in flight (STT/LLM/TTS-audio fetch) we must not open a
+        // new capture: it would race into a second /api/turn on the same session.
+        // Captures may still open while the agent is *speaking* (pre-roll), but never
+        // while a turn is being processed.
+        if (isSendingRef.current) {
+          speechFrames = 0;
+          return;
+        }
+        const busy = isSpeakingRef.current;
         const bargeGate = Math.max(0.04, speechThreshold * 1.8);
         const gate = speechThreshold;
 
@@ -677,7 +743,7 @@ export default function ParkVaaniWorkspace() {
           if (isRecording) voicedFrames += 1;
           // While the agent is busy, open the recorder on the first frame so the caller's
           // opening words are kept; that pre-roll is dropped unless the speech is confirmed.
-          if (!isRecording && (busy ? speechFrames >= 1 : speechFrames >= 2)) {
+          if (!isRecording && (busy ? speechFrames >= 1 : speechFrames >= 3)) {
             startRecorder(busy);
           }
           const confirmed = speechFrames >= 3;
@@ -696,6 +762,8 @@ export default function ParkVaaniWorkspace() {
             stopSpeechOutput();
             interruptedNextTurnRef.current = true;
             setCallStatus("Interrupted");
+            const q = queuedPreRollRef.current;
+            if (q) { queuedPreRollRef.current = null; void sendUtterance(q, { measuredSttMs: 0, forceInterrupt: true }); }
             setTranscript((prev) =>
               prev.map((item, idx) =>
                 idx === prev.length - 1 && item.role === "assistant"
@@ -717,12 +785,22 @@ export default function ParkVaaniWorkspace() {
             // at 800 ms to keep the turn responsive.
             const captureMs = now - captureStartedAt;
             const silenceLimit = captureMs > 5000 ? 800 : 1200;
-            if (now - silenceStart > silenceLimit) {
+            // Safety net: no capture may run forever (the runaway 16 s case). 20 s is far
+            // beyond any real utterance and only triggers if silence detection is defeated
+            // by echo/noise, so it cannot cut off a genuine customer sentence.
+            const hardMaxMs = 20000;
+            if (
+              now - silenceStart > silenceLimit ||
+              captureMs > hardMaxMs
+            ) {
               isRecording = false;
-              try {
-                mediaRecorderRef.current?.stop();
-              } catch {
-                // ignore
+              if (mediaRecorderRef.current) {
+                try {
+                  mediaRecorderRef.current.stop();
+                } catch {
+                  // ignore
+                }
+                mediaRecorderRef.current = null;
               }
             }
           } else {

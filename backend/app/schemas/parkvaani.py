@@ -62,8 +62,8 @@ class PassShareRequest(BaseModel):
 
 class VerifyAccountRequest(BaseModel):
     session_id: str = "demo-session"
-    account_id: str
-    pin: str
+    account_id: str = Field(..., min_length=1, max_length=32)
+    pin: str = Field(..., pattern=r"^\d{4}$")
 
 
 class InterruptRequest(BaseModel):

@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mcp_server.server import handle_mcp_rpc  # noqa: E402
+from app.db.database import hash_pin, verify_pin  # noqa: E402
 
 
 def _now_iso() -> str:
@@ -104,7 +105,7 @@ def verify_account_pin(
         )
         return {"status": "failed", "reason": "Account ID not found."}
 
-    if row["pin"] != clean_pin:
+    if not verify_pin(clean_pin, row["pin"]):
         conn.execute(
             """
             INSERT INTO security_events (session_id, account_id, event_type, detail, created_at)
@@ -113,6 +114,13 @@ def verify_account_pin(
             (session_id, clean_acc, f"Invalid 4-digit PIN provided for {clean_acc}", now),
         )
         return {"status": "failed", "reason": "Incorrect 4-digit PIN."}
+
+    # Safe migration: if a legacy plaintext PIN matched, upgrade it to a hash now.
+    if "$" not in str(row["pin"] or ""):
+        conn.execute(
+            "UPDATE accounts SET pin = ? WHERE account_id = ?",
+            (hash_pin(clean_pin), row["account_id"]),
+        )
 
     conn.execute(
         "UPDATE call_sessions SET account_id = ?, verified = 1, updated_at = ? WHERE session_id = ?",

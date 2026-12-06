@@ -240,5 +240,29 @@ class TestParkVaaniJudgeSuite(unittest.TestCase):
         self.assertIn("not in our society/office parking knowledge base", out_kb["turn"]["assistant_reply"])
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    def test_10_devanagari_resident_replies(self) -> None:
+        cases = [
+            ("विजिटर आ रहा है, पार्किंग कैसे अरेंज करूँ", "visitor_arrival_guidance"),
+            ("कोई जगह नहीं मिल रही", "no_space_guidance"),
+            ("QR पास नहीं चल रहा", "qr_pass_issue"),
+            ("EV चार्जर खराब है", "ev_issue"),
+            ("गाड़ी नंबर भूल गया", "forgot_vehicle_details"),
+            ("संपर्क किससे करूँ, शिकायत है", "contact_guidance"),
+        ]
+        for transcript, expected_intent in cases:
+            res = self._turn(transcript, session_id="dev-hi")
+            self.assertEqual(
+                res["turn"]["metrics"]["intent"], expected_intent, (transcript, res["turn"]["assistant_reply"])
+            )
+            # Devanagari input should yield a Devanagari reply.
+            self.assertTrue(
+                any("\u0900" <= ch <= "\u097f" for ch in res["turn"]["assistant_reply"]),
+                (transcript, res["turn"]["assistant_reply"]),
+            )
+
+        # Overbroad guard: a pure "all bays occupied" note must not be treated as wrong parking.
+        occ = self._turn("Sab bays occupied hain, koi space nahi", session_id="dev-hi")
+        self.assertEqual(occ["turn"]["metrics"]["intent"], "no_space_guidance")
+
+    if __name__ == "__main__":
+        unittest.main(verbosity=2)

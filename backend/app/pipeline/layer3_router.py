@@ -39,6 +39,34 @@ OUT_OF_KB_TOPICS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Resident-assistant intent patterns (English / Hindi / Hinglish)
+VISITOR_ARRIVAL_RE = re.compile(
+    r"(visitor|guest|mehmaan|विजिटर|मेहमान).*(arriving|coming|reach|aa raha|aane wala|aa rahi|आ रहा|आ रही)|"
+    r"arrange (visitor )?parking|how (do|can) i (book|arrange|get).*(parking|slot|bay)|पार्किंग.*कैसे",
+    re.IGNORECASE,
+)
+NO_SPACE_RE = re.compile(
+    r"cannot find.*(space|slot|bay|parking)|no (space|slot|bay|parking)|all (bays|slots).*(occupied|full)|"
+    r"sab (occupied|full|bhar)|koi .*space nahi|nahi mil|nhi mil|जगह.*(नहीं|nahi)|खाली.*(नहीं|nahi)|भरा हुआ",
+    re.IGNORECASE,
+)
+QR_ISSUE_RE = re.compile(
+    r"(qr|pass|gate|पास|गेट).*(not working|fail|invalid|scan|open|reject|nahi chal|nahi chalta|nahi khul|नहीं चल|नहीं खुल|खराब)|"
+    r"gate (not|won't|wont) open|pass.*nahi|पास.*(नहीं|खराब)",
+    re.IGNORECASE,
+)
+EV_ISSUE_RE = re.compile(r"\b(ev|charger|charging|ईवी|चार्जर|चार्जिंग)\b", re.IGNORECASE)
+FORGOT_VEHICLE_RE = re.compile(
+    r"forgot.*(vehicle|plate|number|gaadi)|vehicle (details|number|plate)|meri gaadi|my (vehicle|plate|car) number|"
+    r"gaadi.*number|bhool|bhoool|गाड़ी.*(भूल|नंबर)|वाहन.*(भूल|नंबर)|भूल गया",
+    re.IGNORECASE,
+)
+CONTACT_RE = re.compile(
+    r"who should i contact|contact (society|office|manager)|society (issue|problem|complaint)|complaint|"
+    r"संपर्क|सोसाइटी (ऑफिस|मैनेजर)|शिकायत",
+    re.IGNORECASE,
+)
+
 # Conversational (non-parking) turns: greetings, introductions, thanks, goodbyes.
 # These must never be routed into the grounded KB, otherwise every "hello" ends up
 # as a cold out_of_knowledge_base refusal.
@@ -241,6 +269,22 @@ def clarify_reply(language: str) -> str:
     return (
         "I didn't catch a parking request there. Should I check free bays, book a slot, or connect the gate guard?"
     )
+
+
+def _localized(language: str, en: str, hi: str, hinglish: str | None = None) -> str:
+    """Pick the reply variant for the detected language, falling back sensibly."""
+    if language == "hindi":
+        return hi
+    if language == "hinglish":
+        return hinglish if hinglish is not None else hi
+    return en
+
+
+_SESSION_CONTEXT: dict[str, dict[str, Any]] = {}
+
+
+def _session_context(session_id: str) -> dict[str, Any]:
+    return _SESSION_CONTEXT.setdefault(session_id, {})
 
 
 def _now_iso() -> str:
@@ -719,8 +763,12 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
     allow_llm_polish = False
 
     is_wrong_parking = bool(
-        re.search(r"\b(wrong|unauthorized|illegal|galat|bina pass|blocking|block)\b", low)
-    )
+        re.search(
+            r"\b(wrong|unauthorized|illegal|galat|bina pass|blocking|block|occupy|occupied|kisi aur|"
+            r"गलत|अनधिकृत|अवैध|कब्जा|किसी और)\b",
+            low,
+        )
+    ) and not bool(NO_SPACE_RE.search(text))
     bg_context: str = "default"
     if re.search(r"\b(ev|electric|charger|charging)\b", low):
         bg_context = "ev"
@@ -730,6 +778,7 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
         bg_context = "gate"
 
     # 1. Cross-account / ownership security guardrail
+    plate_found = layer2_stt.extract_plate(text)
     cross_violation = _detect_other_account_access(text, active_account_id, is_wrong_parking)
     if cross_violation:
         intent = "security_blocked"
@@ -771,17 +820,38 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
 
         if not reply:
             wants_human = bool(
-                re.search(r"\b(human|representative|guard|security|agent|manager|person|baat karao|insaan)\b", low)
+                re.search(
+                    r"\b(human|representative|guard|security|agent|manager|person|baat karao|insaan|"
+                    r"इंसान|गार्ड|सिक्योरिटी|मैनेजर)\b",
+                    low,
+                )
             )
-            wants_cancel = bool(re.search(r"\b(cancel|delete|remove|hatao|radd)\b", low))
-            wants_modify = bool(re.search(r"\b(reschedule|modify|change|update|extend|badlo|badal)\b", low))
-            wants_confirm = bool(re.search(r"\b(confirm|yes|haan|ha|ok|proceed|sure)\b", low))
+            wants_cancel = bool(
+                re.search(r"\b(cancel|delete|remove|hatao|radd|रद्द|हटाओ|कैंसिल)\b", low)
+            )
+            wants_modify = bool(
+                re.search(
+                    r"\b(reschedule|modify|change|update|extend|badlo|badal|make it|set it|बदल|बदलो|अपडेट)\b",
+                    low,
+                )
+            )
+            wants_confirm = bool(
+                re.search(r"\b(confirm|yes|haan|ha|ok|proceed|sure|हाँ|हां|जी|ठीक|पक्का)\b", low)
+            )
             wants_view_mine = bool(
                 re.search(r"\b(my booking|my appointment|my reservation|meri booking|view appointment|show my)\b", low)
             )
-            wants_book = bool(re.search(r"\b(book|reserve|lock|slot chahiye|chahiye|kar do|karna hai)\b", low))
+            wants_book = bool(
+                re.search(
+                    r"\b(book|reserve|lock|slot chahiye|chahiye|kar do|karna hai|बुक|रिज़र्व|बुकिंग|स्लॉट चाहिए)\b",
+                    low,
+                )
+            )
             wants_check = bool(
-                re.search(r"\b(check|available|availability|free|vacant|khali|kitne|show slots|status|list)\b", low)
+                re.search(
+                    r"\b(check|available|availability|free|vacant|khali|kitne|show slots|status|list|खाली|उपलब्ध|चेक|स्लॉट|बे)\b",
+                    low,
+                )
             )
             explicit_window = _extract_time_window(text)
             mentioned_slot = _extract_slot_id(text)
@@ -1016,23 +1086,39 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
             # F. Report wrong / unauthorized parking
             elif is_wrong_parking:
                 intent = "report_wrong_parking"
-                slot_id = _extract_slot_id(text) or "A1"
-                plate = plate_found or "UNLISTED"
-                db_t0 = time.perf_counter()
-                w_res = layer4_tools.report_wrong_parking(
-                    conn,
-                    session_id=req.session_id,
-                    account_id=active_account_id,
-                    slot_id=slot_id,
-                    offending_plate=plate,
-                    description=text,
-                    representative_online=rep_online,
-                )
-                db_ms += int((time.perf_counter() - db_t0) * 1000)
-                reply = (
-                    f"Wrong-parking report {w_res['report_id']} logged for Bay {slot_id} (Vehicle {plate}). "
-                    "Gate Security has been alerted. Would you like to connect with a guard?"
-                )
+                slot_id = _extract_slot_id(text)
+                plate = plate_found
+                if slot_id and plate:
+                    db_t0 = time.perf_counter()
+                    w_res = layer4_tools.report_wrong_parking(
+                        conn,
+                        session_id=req.session_id,
+                        account_id=active_account_id,
+                        slot_id=slot_id,
+                        offending_plate=plate,
+                        description=text,
+                        representative_online=rep_online,
+                    )
+                    db_ms += int((time.perf_counter() - db_t0) * 1000)
+                    reply = _localized(
+                        reply_language,
+                        f"Wrong-parking report {w_res['report_id']} logged for Bay {slot_id} (Vehicle {plate}). "
+                        "Gate Security has been alerted. Would you like to connect with a guard?",
+                        f"Wrong-parking report {w_res['report_id']} Bay {slot_id} (Vehicle {plate}) ke liye log ho gaya. "
+                        "Gate Security ko alert kar diya gaya. Guard se connect karna hai?",
+                        f"Wrong-parking report {w_res['report_id']} Bay {slot_id} (Vehicle {plate}) ke liye log ho gaya. "
+                        "Gate Security ko alert kar diya. Guard se connect karna hai?",
+                    )
+                else:
+                    reply = _localized(
+                        reply_language,
+                        "I'm sorry your bay is occupied. Tell me the bay number and the offending vehicle's plate "
+                        "and I'll file a wrong-parking report to gate security. Or say 'connect guard' for immediate help.",
+                        "Aapka bay kisi aur ne occupy kar liya hai. Bay number aur gaadi ka number bataiye, "
+                        "main gate security ko report bhejunga. Ya 'guard se connect karo' boliye.",
+                        "Aapka bay kisi aur ne occupy kar liya hai. Bay number aur gaadi ka number bataiye, "
+                        "main gate security ko report bhej dunga. Ya 'guard se connect karo' boliye.",
+                    )
 
             # G. Reserve / Book slot (multi-turn draft; English & mid-conversation Hinglish)
             elif wants_book or plate_found or pending.get("awaiting") == "plate_for_booking":
@@ -1059,7 +1145,7 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
                 gate_pass = outcome["gate_pass"]
 
             # H. Check Available Slots
-            elif wants_check:
+            elif wants_check and not NO_SPACE_RE.search(text):
                 intent = "check_slots"
                 s_type = _extract_slot_type(text)
                 zone = "Zone A" if "zone a" in low else ("Zone B" if "zone b" in low else None)
@@ -1081,6 +1167,163 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
                     )
                 else:
                     reply = "All matching parking bays are currently occupied."
+
+            # J. Resident assistant: visitor arriving -> guidance + live availability
+            elif VISITOR_ARRIVAL_RE.search(text) and not wants_book:
+                intent = "visitor_arrival_guidance"
+                db_t0 = time.perf_counter()
+                avail = layer4_tools.check_available_slots(conn, slot_type="Visitor")["available_slots"]
+                db_ms += int((time.perf_counter() - db_t0) * 1000)
+                free_txt = _format_bays(avail) if avail else "no visitor bay is free right now"
+                reply = _localized(
+                    reply_language,
+                    "To arrange visitor parking: 1) I check free visitor bays, 2) you give me the vehicle number and arrival time, "
+                    f"3) I book the slot and issue a QR gate pass. Free visitor bays right now: {free_txt}. "
+                    "Tell me the vehicle number and arrival time and I'll book it.",
+                    "विज़िटर पार्किंग अरेंज करने के लिए: 1) खाली विज़िटर बे चेक करूँ, 2) वाहन नंबर और आगमन समय बताएं, "
+                    f"3) मैं स्लॉट बुक करके QR गेट पास दूँगा। अभी खाली विज़िटर बे: {free_txt}. "
+                    "वाहन नंबर और आगमन समय बताएं, मैं बुक कर दूँगा।",
+                    "Visitor parking arrange karne ke liye: 1) free bay check karo, 2) vehicle number aur time batao, "
+                    f"3) main slot book karke QR gate pass dunga. Abhi khali visitor bays: {free_txt}. "
+                    "Bataiye vehicle number aur arrival time, main book kar dunga.",
+                )
+
+            # L. Resident assistant: no available space -> real availability + alternatives + escalation
+            elif NO_SPACE_RE.search(text):
+                intent = "no_space_guidance"
+                db_t0 = time.perf_counter()
+                all_bays = layer4_tools.check_available_slots(conn)["available_slots"]
+                db_ms += int((time.perf_counter() - db_t0) * 1000)
+                if all_bays:
+                    free_txt = _format_bays(all_bays)
+                    reply = _localized(
+                        reply_language,
+                        f"Actually {len(all_bays)} bay(s) are free right now: {free_txt}. Would you like to reserve one?",
+                        f"अभी {len(all_bays)} बे खाली हैं: {free_txt}. कोई बुक करना है?",
+                        f"Abhi {len(all_bays)} bay khali hain: {free_txt}. Koi book karna hai?",
+                    )
+                else:
+                    reply = _localized(
+                        reply_language,
+                        "All parking bays are currently occupied. Try a different time (morning/evening) or zone; "
+                        "overnight parking needs gate security pre-approval. If this is urgent, say 'connect guard' "
+                        "or contact the society office.",
+                        "अभी सभी पार्किंग बे ऑक्युपाइड हैं। दूसरा समय (सुबह/शाम) या ज़ोन ट्राई करें; "
+                        "रात भर पार्किंग के लिए गेट सिक्योरिटी की प्री-अप्रूवल चाहिए। ज़रूरी हो तो 'guard se connect karo' "
+                        "बोलें या सोसाइटी ऑफिस से संपर्क करें।",
+                        "Abhi sab bays occupied hain. Doosra time ya zone try karo; overnight parking ke liye "
+                        "gate security approval chahiye. Urgent ho to 'guard se connect karo' bolo ya society office contact karo.",
+                    )
+
+            # M. Resident assistant: QR pass not working -> verify appointment + escalate
+            elif QR_ISSUE_RE.search(text):
+                intent = "qr_pass_issue"
+                if not verified:
+                    reply = _localized(
+                        reply_language,
+                        "I can check your pass once you verify your Account ID and 4-digit PIN. "
+                        "Or say 'connect guard' for manual gate entry.",
+                        "पास चेक करने के लिए अपना अकाउंट ID और 4-अंकी PIN verify करें। "
+                        "या मैनुअल गेट एंट्री के लिए 'guard se connect karo' बोलें।",
+                        "PIN verify karo, main aapka pass check karunga. Ya 'guard se connect karo' manual entry ke liye.",
+                    )
+                else:
+                    db_t0 = time.perf_counter()
+                    appts = layer4_tools.get_account_appointments(conn, active_account_id)
+                    db_ms += int((time.perf_counter() - db_t0) * 1000)
+                    if appts:
+                        a = appts[0]
+                        reply = _localized(
+                            reply_language,
+                            f"Your pass {a['qr_pass_token']} is for Bay {a['slot_id']} on {a['booking_date']} {a['time_window']}. "
+                            "If the gate still rejects it, the time window may have expired or the plate may not match. "
+                            "Say 'connect guard' for manual verification.",
+                            f"आपका पास {a['qr_pass_token']} Bay {a['slot_id']} के लिए है ({a['booking_date']} {a['time_window']}). "
+                            "गेट रिजेक्ट करे तो टाइम विंडो एक्सपायर हुआ हो सकता है या प्लेट मिसमैच है। "
+                            "मैनुअल वेरिफिकेशन के लिए 'guard se connect karo' बोलें।",
+                            f"Aapka pass {a['qr_pass_token']} Bay {a['slot_id']} ke liye hai ({a['booking_date']} {a['time_window']}). "
+                            "Gate reject kare to time window expire hua ho sakta hai ya plate mismatch. "
+                            "'Guard se connect karo' manual verification ke liye.",
+                        )
+                    else:
+                        reply = _localized(
+                            reply_language,
+                            "No active booking found under your account. You may need a new visitor booking. "
+                            "Say 'connect guard' for manual entry.",
+                            "आपके अकाउंट में कोई एक्टिव बुकिंग नहीं है। नया विज़िटर बुकिंग चाहिए। "
+                            "मैनुअल एंट्री के लिए 'guard se connect karo' बोलें।",
+                            "Aapke account mein koi active booking nahi hai. Naya visitor booking chahiye. "
+                            "'Guard se connect karo' manual entry ke liye.",
+                        )
+
+            # N. Resident assistant: EV charging issue -> rules + availability + escalation
+            elif EV_ISSUE_RE.search(text) and re.search(r"\b(issue|problem|not working|fault|broken|kharab|nahi chal|खराब|नहीं चल|समस्या)\b", low):
+                intent = "ev_issue"
+                db_t0 = time.perf_counter()
+                ev_bays = layer4_tools.check_available_slots(conn, slot_type="EV")["available_slots"]
+                db_ms += int((time.perf_counter() - db_t0) * 1000)
+                free_txt = _format_bays(ev_bays) if ev_bays else "no EV bay free"
+                reply = _localized(
+                    reply_language,
+                    "EV bays B1/B2: 7.4kW/22kW charging at Rs 14/kWh residents, Rs 18/kWh visitors; vacate within 30 min after full charge. "
+                    f"Free EV bays now: {free_txt}. If a charger is faulty, say 'connect guard' or contact society maintenance.",
+                    "EV बे B1/B2: 7.4kW/22kW चार्जिंग, रेजिडेंट्स Rs 14/kWh, विज़िटर्स Rs 18/kWh; फुल चार्ज के 30 मिनट बाद वैकेट करें। "
+                    f"अभी खाली EV बे: {free_txt}. चार्जर खराब हो तो 'guard se connect karo' बोलें या सोसाइटी मेंटेनेंस से संपर्क करें।",
+                    "EV bays B1/B2: 7.4kW/22kW, residents Rs 14/kWh, visitors Rs 18/kWh; full charge ke 30 min baad vacate. "
+                    f"Abhi khali EV bays: {free_txt}. Charger kharab ho to 'guard se connect karo' ya society maintenance contact karo.",
+                )
+
+            # O. Resident assistant: forgot vehicle details -> show own bookings (PIN gated)
+            elif FORGOT_VEHICLE_RE.search(text):
+                intent = "forgot_vehicle_details"
+                if not verified:
+                    reply = _localized(
+                        reply_language,
+                        "Please verify your Account ID and 4-digit PIN and I'll show your vehicle and booking details.",
+                        "अपना अकाउंट ID और 4-अंकी PIN verify करें, मैं आपकी गाड़ी और बुकिंग डिटेल्स दिखाऊँगा।",
+                        "Account ID aur 4-digit PIN verify karo, main aapki gaadi aur booking details dikhata hoon.",
+                    )
+                else:
+                    db_t0 = time.perf_counter()
+                    appts = layer4_tools.get_account_appointments(conn, active_account_id)
+                    db_ms += int((time.perf_counter() - db_t0) * 1000)
+                    if appts:
+                        a = appts[0]
+                        reply = _localized(
+                            reply_language,
+                            f"Your last booking: Bay {a['slot_id']}, vehicle {a['vehicle_plate']}, "
+                            f"{a['booking_date']} {a['time_window']} (ID {a['appointment_id']}).",
+                            f"आपकी आखिरी बुकिंग: Bay {a['slot_id']}, वाहन {a['vehicle_plate']}, "
+                            f"{a['booking_date']} {a['time_window']} (ID {a['appointment_id']}).",
+                            f"Aapki last booking: Bay {a['slot_id']}, gaadi {a['vehicle_plate']}, "
+                            f"{a['booking_date']} {a['time_window']} (ID {a['appointment_id']}).",
+                        )
+                    else:
+                        reply = _localized(
+                            reply_language,
+                            "No active booking found. If you need to register a vehicle, book a visitor slot with the plate number.",
+                            "कोई एक्टिव बुकिंग नहीं है। गाड़ी रजिस्टर करने के लिए विज़िटर स्लॉट बुक करें प्लेट नंबर के साथ।",
+                            "Koi active booking nahi. Gaadi register karne ke liye visitor slot book karo plate number ke saath.",
+                        )
+
+            # P. Resident assistant: contact/escalation guidance
+            elif CONTACT_RE.search(text):
+                intent = "contact_guidance"
+                if wants_human:
+                    pass
+                else:
+                    reply = _localized(
+                    reply_language,
+                    "For parking/entry/security issues contact Gate Security (say 'connect guard'). "
+                    "For society management, maintenance or billing issues contact the Society Office/Manager. "
+                    "For emergencies call local emergency services.",
+                    "पार्किंग/एंट्री/सिक्योरिटी के मुद्दों के लिए Gate Security से संपर्क करें ('guard se connect karo' बोलें)। "
+                    "सोसाइटी मैनेजमेंट, मेंटेनेंस या बिलिंग के लिए Society Office/Manager से संपर्क करें। "
+                    "इमरजेंसी में लोकल इमरजेंसी सर्विसेज़ कॉल करें।",
+                    "Parking/entry/security ke liye Gate Security (bolo 'guard se connect karo'). "
+                    "Society management, maintenance ya billing ke liye Society Office/Manager contact karo. "
+                    "Emergency mein local emergency services call karo.",
+                )
 
             # I. Grounded KB -> conversational small talk -> safe redirect / out-of-KB refusal
             else:
@@ -1179,6 +1422,17 @@ async def orchestrate_turn(conn: sqlite3.Connection, req: TurnRequest) -> TurnRe
         assistant_reply=reply,
         metrics=metrics,
     )
+
+    # Remember relevant details for follow-up turns.
+    _ctx = _session_context(req.session_id)
+    _ctx["last_intent"] = intent
+    _ctx["last_account"] = active_account_id
+    if gate_pass:
+        _ctx["last_slot_id"] = gate_pass.get("slot_id")
+        _ctx["last_vehicle"] = gate_pass.get("vehicle_plate")
+        _ctx["last_time_window"] = gate_pass.get("time_window")
+    if plate_found:
+        _ctx["last_vehicle"] = plate_found
 
     return TurnResponse(
         session_id=req.session_id,

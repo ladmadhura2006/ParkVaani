@@ -8,6 +8,15 @@ __pycache__/
 .env
 .env.local
 .env*.local
+*.env
+
+# Local databases (never commit demo/production data)
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
 
 # Build outputs
 .next/

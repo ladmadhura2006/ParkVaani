@@ -10,6 +10,17 @@ class Settings(BaseSettings):
     APP_NAME: str = "ParkVaani — AI Voice Parking & Gate Agent"
     FRONTEND_ORIGIN: str = "http://localhost:3000"
 
+    # Security / auth (used only when the auth router is mounted)
+    JWT_SECRET_KEY: str = ""
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    MONGODB_URI: str = ""
+    MONGODB_DB_NAME: str = "parkvaani"
+
+    # Debug / maintenance toggles (disabled by default in production)
+    ALLOW_DB_RESET: bool = False
+    RESET_TOKEN: str = ""
+
     # Persistence: SQLite default for instant zero-config startup;
     # set DATABASE_URL=postgresql://... for production PostgreSQL (uses identical SQL schema).
     SQLITE_DB_PATH: str = str(BACKEND_ROOT / "parkvaani.db")
