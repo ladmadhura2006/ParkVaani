@@ -511,6 +511,10 @@ export default function ParkVaaniWorkspace() {
           autoGainControl: true,
         },
       });
+      if (!callActiveRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
       mediaStreamRef.current = stream;
       const AudioCtx =
         window.AudioContext ||
@@ -1076,13 +1080,18 @@ export default function ParkVaaniWorkspace() {
       restartTimerRef.current = null;
     }
     if (recognitionRef.current) {
+      recognitionRef.current.onresult = null;
+      recognitionRef.current.onerror = null;
+      recognitionRef.current.onend = null;
       try {
         recognitionRef.current.stop();
       } catch {
         // ignore
       }
+      recognitionRef.current = null;
     }
     stopSpeechOutput();
+    setLiveInterim("");
     setCallActive(false);
     setCallStatus("Ended");
     try {
